@@ -457,8 +457,9 @@ def apply_event(
                     stats["links_skipped"] += 1
                     stats["seconds"] = round(time.time() - started, 2)
                     return stats
-            except OSError:
+            except OSError as err:
                 stats["links_failed"] += 1
+                stats["error"] = f"读取文件信息失败：{err}"
                 stats["seconds"] = round(time.time() - started, 2)
                 return stats
         try:
@@ -548,6 +549,7 @@ def scan_rule(
     trigger: str = "manual",
     progress: Optional[Callable[[Dict[str, Any]], None]] = None,
     global_excludes: Optional[List[str]] = None,
+    should_cancel: Optional[Callable[[], bool]] = None,
 ) -> Dict[str, Any]:
     """扫描一组目录：补齐链接、同步元数据并清理无效项。"""
     started = time.time()
@@ -625,6 +627,10 @@ def scan_rule(
         stats["error"] = f"扫描目录不存在：{walk_root}"
         return stats
     for current, dir_names, file_names in os.walk(walk_root):
+        if should_cancel is not None and should_cancel():
+            stats["cancelled"] = 1
+            stats["seconds"] = round(time.time() - started, 1)
+            return stats
         current_path = Path(current)
         if is_excluded(rule, str(current_path)):
             dir_names[:] = []
@@ -954,11 +960,11 @@ def _history_media(src_path: str, target_root: str = "") -> str:
     if not src_path:
         return ""
     try:
-        from app.application.history import (  # pylint: disable=import-outside-toplevel
-            get_transfer_history_repository,
+        from app.db.oper.transferhistory import (  # pylint: disable=import-outside-toplevel
+            TransferHistoryOper,
         )
 
-        snapshot = get_transfer_history_repository().get_success_by_src(
+        snapshot = TransferHistoryOper().get_success_by_src(
             src_path, storage="local"
         )
     except Exception:  # pragma: no cover - 宿主接口缺失或查询失败时静默降级

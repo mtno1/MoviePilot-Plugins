@@ -41,6 +41,8 @@ from .engine import (
     target_path,
 )
 from .rules import (
+    MAX_RULES,
+    humanize_error,
     MirrorRule,
     OrganizeRule,
     SyncRule,
@@ -76,6 +78,7 @@ MAX_EVENTS = 100
 # /clear-notify 的 target 取值与展示名（hit 只清命中列表，unaccepted 只清未匹配缓冲）
 CLEAR_TARGET_LABELS = {"hit": "命中", "unaccepted": "未匹配"}
 CLEAR_TARGETS = ("hit", "unaccepted", "all")
+RECONFIRM_TTL_SECONDS = 30.0
 # 各功能的（命中通知列表, 未匹配缓冲）字段名
 NOTIFY_FIELDS = {
     "sync": ("_events", "_ignored_events"),
@@ -92,6 +95,23 @@ BENIGN_ORGANIZE_HINTS = (
     "请等待当前任务结束后重新整理",
     "没有找到可整理的媒体文件",
 )
+
+
+def _as_dict(value: Any) -> Dict[str, Any]:
+    """把持久化字段收敛成字典：类型漂移（被手改/旧版本）时按空字典处理。"""
+    return value if isinstance(value, dict) else {}
+
+
+def _as_dict_rows(value: Any) -> Dict[str, Any]:
+    """统计/页码这类 {下标: 值} 的持久化字段。"""
+    return value if isinstance(value, dict) else {}
+
+
+def _as_rows(value: Any) -> list:
+    """事件/记录列表：只保留字典条目，脏条目直接丢掉。"""
+    if not isinstance(value, list):
+        return []
+    return [item for item in value if isinstance(item, dict)]
 
 
 def _is_benign_organize_rejection(message: str, reason: str = "") -> bool:
@@ -278,7 +298,7 @@ class Cd2StrmSync(_PluginBase):
         "对象移到回收站（保护白名单命中的对象不移动）。三者互不影响，共用通知。"
     )
     plugin_icon = "https://raw.githubusercontent.com/mtno1/MoviePilot-Plugins/main/icons/cd2strmsync.png"
-    plugin_version = "1.34.1"
+    plugin_version = "1.35.0"
     plugin_author = "mtno1"
     plugin_label = "云盘"
     plugin_config_prefix = "cd2strmsync_"
@@ -306,7 +326,9 @@ class Cd2StrmSync(_PluginBase):
         self._actions: List[Dict[str, Any]] = []
         self._display: Dict[str, Any] = {"page_size": 5, "pages": {}}
         self._scanning: Dict[str, bool] = {}
+        self._confirm_armed: Dict[str, float] = {}
         self._progress: Dict[str, Dict[str, Any]] = {}
+        self._scan_cancel: Dict[str, bool] = {}
         self._organize_rules: List[OrganizeRule] = []
         self._organize_globals: Dict[str, Any] = {}
         self._organize_stats: Dict[str, Dict[str, Any]] = {}
@@ -333,11 +355,15 @@ class Cd2StrmSync(_PluginBase):
         self._organize_busy = False
         self._last_error = ""
         self._dirty = False
+        self._timers: set[threading.Timer] = set()
+        self._timers_lock = threading.Lock()
+        self._stopping = threading.Event()
 
     def init_plugin(self, config: dict = None) -> None:
         """按配置重建目录规则、推送订阅与事件调度。"""
         self.stop_service()
         self._release_runtime()
+        self._stopping.clear()
         payload = dict(config or {})
         self._globals = parse_globals(payload)
         fallback_host = _strip_scheme(str(self._globals.get("cd2_host") or ""))
@@ -423,6 +449,13 @@ class Cd2StrmSync(_PluginBase):
                 "description": "参数 index 为目录组下标",
             },
             {
+                "path": "/stop",
+                "endpoint": self.api_stop,
+                "methods": ["POST"],
+                "summary": "停止正在进行的目录扫描",
+                "description": "参数 index 为目录组下标；当前文件处理完即中止，已完成的改动不回滚",
+            },
+            {
                 "path": "/rule",
                 "endpoint": self.api_rule,
                 "methods": ["POST"],
@@ -441,7 +474,8 @@ class Cd2StrmSync(_PluginBase):
                 "endpoint": self.api_clear,
                 "methods": ["POST"],
                 "summary": "清空某个目录组的显示数值",
-                "description": "参数 index 为目录组下标；只清空统计数值，不影响操作记录与文件",
+                "description": "参数 index 为目录组下标；只清空统计数值，不影响操作记录与文件；"
+                "破坏性操作，需连续点击两次确认",
             },
             {
                 "path": "/purge",
@@ -549,6 +583,11 @@ class Cd2StrmSync(_PluginBase):
             rules = [SyncRule()]
             config.update(build_rule_config(0, rules[0]))
         config["rule_count"] = len(rules)
+        if len(rules) < MAX_RULES:
+            # 新建槽位的模型先按默认值填好：链接方式=strm、strm 内容=cloud、
+            # 映射方式=cd2、模板与视频/元数据后缀自动填默认值；
+            # 路径仍留空，保存时空白组不会被创建。
+            config.update(build_rule_config(len(rules), SyncRule()))
         organize_rules = parse_organize_rules(config)
         if not organize_rules:
             organize_rules = [OrganizeRule()]
@@ -596,7 +635,7 @@ class Cd2StrmSync(_PluginBase):
                     "props": {
                         "type": "info",
                         "variant": "tonal",
-                        "text": "插件未启用：请先填写 CloudDrive2 地址与 API 令牌，并开启插件。",
+                        "text": "插件未启用：请先填写 CloudDrive2 地址与 API 令牌，并开启插件（在插件列表卡片上点「配置」进入配置页）。",
                     },
                 }
             ]
@@ -607,7 +646,7 @@ class Cd2StrmSync(_PluginBase):
                     "props": {
                         "type": "info",
                         "variant": "tonal",
-                        "text": "尚未配置目录组：请在插件配置中添加「源目录」与「目的目录」。",
+                        "text": "尚未配置目录组：请在插件配置中添加「源目录」与「目的目录」（在插件列表卡片上点「配置」进入配置页）。",
                     },
                 }
             ]
@@ -642,6 +681,8 @@ class Cd2StrmSync(_PluginBase):
             self._mirror_rules,
             self._mirror_snapshot(),
             list(reversed(self._mirror_records))[:MAX_EVENTS],
+            globals=self._globals,
+            armed_keys=self._armed_keys(),
         )
 
     def get_service(self) -> List[Dict[str, Any]]:
@@ -684,6 +725,7 @@ class Cd2StrmSync(_PluginBase):
 
     def stop_service(self) -> None:
         """停止订阅、调度线程并释放客户端。"""
+        self._cancel_timers()
         if self._dispatcher:
             self._dispatcher.stop()
         for subscriber in self._subscribers:
@@ -702,6 +744,26 @@ class Cd2StrmSync(_PluginBase):
             return
         for index in range(len(self._rules)):
             self._start_scan(index, trigger="command")
+
+    def _armed_keys(self) -> List[str]:
+        """当前处于「再次点击确认」状态的按钮键(30 秒内有效)。"""
+        now = time.monotonic()
+        with self._state_lock:
+            return [
+                key
+                for key, armed in self._confirm_armed.items()
+                if now - armed <= RECONFIRM_TTL_SECONDS
+            ]
+
+    def _reconfirm(self, key: str, message: str) -> str:
+        """二次确认闸门：首次调用返回提示语，30 秒内再次调用返回空串表示执行。"""
+        now = time.monotonic()
+        with self._state_lock:
+            armed = self._confirm_armed.pop(key, None)
+            if armed is not None and now - armed <= RECONFIRM_TTL_SECONDS:
+                return ""
+            self._confirm_armed[key] = now
+        return message
 
     def api_status(self) -> Dict[str, Any]:
         """返回插件运行状态。"""
@@ -724,11 +786,37 @@ class Cd2StrmSync(_PluginBase):
             return {"success": False, "message": "目录组不存在", "data": None}
         if not self._rules[index].enabled:
             return {"success": False, "message": "该目录组已停用，请先启用", "data": None}
+        rule = self._rules[index]
+        if rule.clean_invalid_dir or rule.clean_invalid_link or rule.clean_invalid_metadata:
+            gate = self._reconfirm(
+                f"scan:{index}",
+                "该目录组开启自动清理：扫描将删除失效链接 / 元数据 / 空目录。再次点击「立即扫描」确认执行",
+            )
+            if gate:
+                return {"success": True, "message": gate, "data": {"gated": True}}
         started = self._start_scan(index)
         return {
             "success": True,
             "message": "扫描已开始，完成后刷新页面查看结果" if started else "该目录组正在扫描中",
             "data": {"index": index, "started": started},
+        }
+
+    def api_stop(self, payload: Dict[str, Any] = Body(default=None)) -> Dict[str, Any]:
+        """请求停止指定目录组的扫描：当前文件处理完即止，已生成结果保留。"""
+        index = _safe_int((payload or {}).get("index"), -1)
+        if not 0 <= index < len(self._rules):
+            return {"success": False, "message": "目录组不存在", "data": None}
+        key = str(index)
+        with self._state_lock:
+            scanning = bool(self._scanning.get(key))
+            if scanning:
+                self._scan_cancel[key] = True
+        return {
+            "success": scanning,
+            "message": "已请求停止：当前文件处理完即中止，已生成的结果保留"
+            if scanning
+            else "该目录组当前没有进行中的扫描",
+            "data": {"index": index, "stopping": scanning},
         }
 
     def api_rule(self, payload: Dict[str, Any] = Body(default=None)) -> Dict[str, Any]:
@@ -744,6 +832,12 @@ class Cd2StrmSync(_PluginBase):
         elif operation == "delete":
             if len(rules) <= 1:
                 return {"success": False, "message": "至少保留一个目录组", "data": None}
+            gate = self._reconfirm(
+                f"rule-del:{index}",
+                "删除该目录组立即生效且不可恢复。再次点击「删除这一组」确认删除",
+            )
+            if gate:
+                return {"success": True, "message": gate, "data": {"gated": True}}
             rules.pop(index)
         else:
             return {"success": False, "message": "不支持的操作", "data": None}
@@ -782,7 +876,7 @@ class Cd2StrmSync(_PluginBase):
                 )
             except Exception as err:  # pylint: disable=broad-except
                 results.append(
-                    {"label": profile["label"], "success": False, "detail": str(err)}
+                    {"label": profile["label"], "success": False, "detail": humanize_error(str(err))}
                 )
             finally:
                 client.close()
@@ -834,6 +928,12 @@ class Cd2StrmSync(_PluginBase):
         index = _safe_int((payload or {}).get("index"), -1)
         if not 0 <= index < len(self._rules):
             return {"success": False, "message": "目录组不存在", "data": None}
+        gate = self._reconfirm(
+            f"clear-num:{index}",
+            "清空后本组计数从零开始。再次点击「清空数值」确认清空",
+        )
+        if gate:
+            return {"success": True, "message": gate, "data": {"gated": True}}
         with self._state_lock:
             self._rule_stats.pop(str(index), None)
             self._dirty = True
@@ -915,6 +1015,23 @@ class Cd2StrmSync(_PluginBase):
         target = str(payload.get("target") or "all").strip().lower()
         if target not in CLEAR_TARGETS:
             return {"success": False, "message": "不支持的 target", "data": None}
+        if scope == "all":
+            with self._state_lock:
+                pending = 0
+                for hit_attr, unaccepted_attr in NOTIFY_FIELDS.values():
+                    if target in ("hit", "all"):
+                        pending += len(getattr(self, hit_attr))
+                    if target in ("unaccepted", "all"):
+                        pending += len(getattr(self, unaccepted_attr))
+                pending_actions = len(self._actions) if (scope == "all" and target == "all") else 0
+            gate = self._reconfirm(
+                f"clear-notify:{scope}:{target}",
+                f"将清空通知 {pending} 条"
+                + (f" / 操作记录 {pending_actions} 条" if pending_actions else "")
+                + "，不可恢复。再次点击「清空通知与记录」确认",
+            )
+            if gate:
+                return {"success": True, "message": gate, "data": {"gated": True}}
         if scope == "all":
             with self._state_lock:
                 cleared = 0
@@ -1003,6 +1120,12 @@ class Cd2StrmSync(_PluginBase):
         scope = str((payload or {}).get("scope") or "sync").strip()
         if scope not in ("sync", "organize", "mirror"):
             return {"success": False, "message": "不支持的视图", "data": None}
+        gate = self._reconfirm(
+            f"clear-count:{scope}",
+            f"将清空 {scope} 视图的统计数值。再次点击「清除计数」确认",
+        )
+        if gate:
+            return {"success": True, "message": gate, "data": {"gated": True}}
         with self._state_lock:
             if scope == "sync":
                 groups = len(self._rule_stats)
@@ -1026,6 +1149,9 @@ class Cd2StrmSync(_PluginBase):
     def api_clear_log(self, payload: Dict[str, Any] = Body(default=None)) -> Dict[str, Any]:
         """只清空插件日志文件（不动 CD2 通知、操作记录与统计）。"""
         del payload
+        gate = self._reconfirm("clear-log", "将清空插件日志文件。再次点击「清空日志」确认")
+        if gate:
+            return {"success": True, "message": gate, "data": {"gated": True}}
         cleared = _truncate_plugin_log()
         return {
             "success": bool(cleared),
@@ -1090,6 +1216,12 @@ class Cd2StrmSync(_PluginBase):
         elif operation == "delete":
             if len(rules) <= 1:
                 return {"success": False, "message": "至少保留一个镜像组", "data": None}
+            gate = self._reconfirm(
+                f"mirror-del:{index}",
+                "删除该镜像组立即生效且不可恢复。再次点击「删除这一组」确认删除",
+            )
+            if gate:
+                return {"success": True, "message": gate, "data": {"gated": True}}
             rules.pop(index)
         else:
             return {"success": False, "message": "不支持的操作", "data": None}
@@ -1124,6 +1256,12 @@ class Cd2StrmSync(_PluginBase):
         elif operation == "delete":
             if len(rules) <= 1:
                 return {"success": False, "message": "至少保留一个整理组", "data": None}
+            gate = self._reconfirm(
+                f"organize-del:{index}",
+                "删除该整理组立即生效且不可恢复。再次点击「删除这一组」确认删除",
+            )
+            if gate:
+                return {"success": True, "message": gate, "data": {"gated": True}}
             rules.pop(index)
         else:
             return {"success": False, "message": "不支持的操作", "data": None}
@@ -1435,9 +1573,7 @@ class Cd2StrmSync(_PluginBase):
             self._dirty = True
         self._persist_state()
         delay = max(0, int(self._globals.get("merge_seconds") or 2))
-        timer = threading.Timer(delay, self._enqueue_organize, args=(index, container_path, "event"))
-        timer.daemon = True
-        timer.start()
+        self._start_timer(delay, self._enqueue_organize, (index, container_path, "event"))
 
     def _organize_reject_reason(self, raw: str) -> str:
         """给出某条通知未被整理受理的具体原因（用于自查）。"""
@@ -2145,6 +2281,11 @@ class Cd2StrmSync(_PluginBase):
         track_progress = trigger in ("manual", "schedule", "once")
         if track_progress:
             self._progress[key] = {"scanned": 0, "stage": "准备", "elapsed": 0.0}
+        with self._state_lock:
+            self._scan_cancel.pop(key, None)
+
+        def _cancelled() -> bool:
+            return bool(self._scan_cancel.get(key))
 
         def _on_progress(payload: Dict[str, Any], key: str = key) -> None:
             """把扫描进度写入内存（仅供页面展示）。"""
@@ -2161,10 +2302,19 @@ class Cd2StrmSync(_PluginBase):
                     trigger=trigger,
                     progress=_on_progress if track_progress else None,
                     global_excludes=self._globals.get("exclude_dirs"),
+                    should_cancel=_cancelled,
                 )
         finally:
+            with self._state_lock:
+                cancelled = bool(self._scan_cancel.pop(key, None))
             if track_progress:
                 self._progress.pop(key, None)
+        if stats.get("cancelled") or cancelled:
+            stats["summary"] = (stats.get("summary") or "") + "（已手动停止）"
+            stats["error"] = ""
+        else:
+            if stats.get("error"):
+                stats["error"] = humanize_error(stats["error"])
         self._store_stats(index, stats)
         self._reconcile_events(index)
         self._notify_scan(rule, index, stats)
@@ -2452,26 +2602,27 @@ class Cd2StrmSync(_PluginBase):
             logger.warning(f"读取插件状态失败：{err}")
             data = {}
         if isinstance(data, dict):
-            self._rule_stats = data.get("rule_stats") or {}
-            self._events = data.get("events") or []
-            self._ignored_events = data.get("ignored_events") or []
-            self._ignored_count = int(data.get("ignored_count") or 0)
-            self._excluded_count = int(data.get("excluded_count") or 0)
-            self._actions = data.get("actions") or []
-            display = data.get("display") or {}
-            if isinstance(display, dict):
-                self._display = {
-                    "page_size": max(5, _safe_int(display.get("page_size"), 5)),
-                    "pages": display.get("pages") or {},
-                }
-            self._organize_stats = data.get("organize_stats") or {}
-            self._organize_records = data.get("organize_records") or []
-            self._organize_ignored = data.get("organize_ignored") or []
-            self._organize_events = data.get("organize_events") or []
-            self._mirror_stats = data.get("mirror_stats") or {}
-            self._mirror_records = data.get("mirror_records") or []
-            self._mirror_ignored = data.get("mirror_ignored") or []
-            self._mirror_events = data.get("mirror_events") or []
+            # 持久化数据可能被手改或被旧版本写歪：全部收敛类型，坏条目丢掉，
+            # 保证插件仍能启动、详情页仍能渲染（而不是整页打不开）
+            self._rule_stats = _as_dict_rows(data.get("rule_stats"))
+            self._events = _as_rows(data.get("events"))
+            self._ignored_events = _as_rows(data.get("ignored_events"))
+            self._ignored_count = _safe_int(data.get("ignored_count"), 0)
+            self._excluded_count = _safe_int(data.get("excluded_count"), 0)
+            self._actions = _as_rows(data.get("actions"))
+            display = _as_dict_rows(data.get("display"))
+            self._display = {
+                "page_size": max(5, min(_safe_int(display.get("page_size"), 5) or 5, 100)),
+                "pages": _as_dict_rows(display.get("pages")),
+            }
+            self._organize_stats = _as_dict_rows(data.get("organize_stats"))
+            self._organize_records = _as_rows(data.get("organize_records"))
+            self._organize_ignored = _as_rows(data.get("organize_ignored"))
+            self._organize_events = _as_rows(data.get("organize_events"))
+            self._mirror_stats = _as_dict_rows(data.get("mirror_stats"))
+            self._mirror_records = _as_rows(data.get("mirror_records"))
+            self._mirror_ignored = _as_rows(data.get("mirror_ignored"))
+            self._mirror_events = _as_rows(data.get("mirror_events"))
             view = str(data.get("active_view") or "sync")
             self._active_view = view if view in ("sync", "organize", "mirror") else "sync"
 
@@ -2506,6 +2657,7 @@ class Cd2StrmSync(_PluginBase):
 
     def _release_runtime(self) -> None:
         """清空运行时引用。"""
+        self._cancel_timers()
         self._stop_organize_worker()
         self._stop_mirror_worker()
         self._dispatcher = None
@@ -2518,15 +2670,41 @@ class Cd2StrmSync(_PluginBase):
             client.close()
         self._clients = []
 
+    def _start_timer(self, delay: float, func, args: tuple = ()) -> None:
+        """登记一次性延迟计时器：触发后自动出队，停止后不再执行。"""
+
+        def _runner() -> None:
+            with self._timers_lock:
+                self._timers.discard(timer)
+            if self._stopping.is_set():
+                return
+            try:
+                func(*args)
+            except Exception as err:  # pylint: disable=broad-except
+                logger.error(f"延迟任务执行失败：{err}")
+
+        timer = threading.Timer(delay, _runner)
+        timer.daemon = True
+        with self._timers_lock:
+            self._timers.add(timer)
+        timer.start()
+
+    def _cancel_timers(self) -> None:
+        """取消全部未触发的延迟计时器，并阻止新的登记。"""
+        self._stopping.set()
+        with self._timers_lock:
+            timers = list(self._timers)
+            self._timers.clear()
+        for timer in timers:
+            timer.cancel()
+
     def _schedule_record_notify(self, record: Dict[str, Any], rule_name: str) -> None:
         """等合并窗口过去后再推送该条操作记录（保证内容已定型）。"""
-        timer = threading.Timer(
+        self._start_timer(
             ACTION_MERGE_SECONDS + 1.0,
             self._notify_record,
-            args=(record, rule_name),
+            (record, rule_name),
         )
-        timer.daemon = True
-        timer.start()
 
     def _notify_record(self, record: Dict[str, Any], rule_name: str) -> None:
         """把一条已定型的操作记录推送到 MoviePilot 通知渠道（含绑定的 Telegram）。"""

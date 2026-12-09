@@ -68,7 +68,7 @@ class SyncRule:
     link_min_size: int = 0
     mount_type: str = "cd2"
     cloud_host: str = ""
-    cd2_root: str = "/mnt/cd2-mount"
+    cd2_root: str = "/mnt/CloudNAS"
     alist_root: str = ""
     link_exts: str = DEFAULT_LINK_EXTS
     metadata_exts: str = DEFAULT_METADATA_EXTS
@@ -134,10 +134,10 @@ class OrganizeRule:
     enabled: bool = True
     src: str = ""
     dst: str = ""
-    cd2_root: str = "/mnt/cd2-mount"
+    cd2_root: str = "/mnt/CloudNAS"
     exclude_dirs: str = ""
     # 插件自身行为
-    notify: bool = False
+    notify: bool = True
     # 说明：整理模式、刮削、类型目录、分类目录、重命名、同名覆盖一律由命中的
     # MoviePilot「目录配置」决定，本插件不再提供这些设置。
 
@@ -188,16 +188,16 @@ class MirrorRule:
 
     # 目录设置（回收站每组单独设置）
     name: str = ""
-    enabled: bool = False
+    enabled: bool = True
     path1: str = ""
     path2: str = ""
     path3: str = ""
-    cd2_root: str = "/mnt/cd2-mount"
+    cd2_root: str = "/mnt/CloudNAS"
     # 仅用于把监听目录的 .strm 换算成镜像目录中的视频文件，不参与保护判定
     media_exts: str = DEFAULT_LINK_EXTS
     # 保护白名单：文件夹名 / 无后缀文件名 / .后缀 / 文件名+后缀，命中的对象不移动
     protect: str = ""
-    notify: bool = False
+    notify: bool = True
 
     def to_dict(self) -> Dict[str, Any]:
         """转换为普通字典。"""
@@ -542,32 +542,32 @@ def parse_global_excludes(config: Optional[Dict[str, Any]]) -> List[str]:
 def default_config() -> Dict[str, Any]:
     """返回配置页默认值（含一个空白规则组）。"""
     payload: Dict[str, Any] = {
-        "enabled": False,
-        "cd2_host": "http://172.17.0.1:19798",
+        "enabled": True,
+        "cd2_host": "http://172.28.1.5:19798",
         "cd2_token": "",
         "cd2_enabled": True,
-        "cd2_host2": "",
+        "cd2_host2": "http://192.168.3.141:29798",
         "cd2_token2": "",
         "cd2_enabled2": True,
-        "notify_only_matched": False,
-        "notify": True,
+        "notify_only_matched": True,
+        "notify": False,
         "notify_merge": True,
-        "notify_merge_seconds": 30,
+        "notify_merge_seconds": 60,
         "debounce_seconds": 5,
         "merge_seconds": 2,
         "global_schedule_enabled": False,
         "global_schedule_hours": 6,
         "onlyonce": False,
         "exclude_row_count": 1,
-        "rule_count": 1,
+        "rule_count": 2,
         "config_view": "sync",
-        "organize_enabled": False,
-        "organize_notify": False,
+        "organize_enabled": True,
+        "organize_notify": True,
         "organize_count": 1,
         "new_organize_slots": 0,
-        "mirror_enabled": False,
-        "mirror_notify": False,
-        "mirror_dry_run": True,
+        "mirror_enabled": True,
+        "mirror_notify": True,
+        "mirror_dry_run": False,
         "mirror_count": 1,
         "new_mirror_slots": 0,
     }
@@ -577,9 +577,45 @@ def default_config() -> Dict[str, Any]:
             for index in range(1, MAX_GLOBAL_EXCLUDES + 1)
         }
     )
-    payload.update(build_rule_config(0, SyncRule()))
-    payload.update(build_organize_config(0, OrganizeRule()))
-    payload.update(build_mirror_config(0, MirrorRule()))
+    # 新装默认目录组：与当前在用配置一致（电视剧 / 电影两组）
+    rule_tv = SyncRule(
+        name="strm",
+        media_dir="/mnt/CloudNAS/115/media/电视剧",
+        local_dir="/mnt/CloudNAS/strm/media/电视剧",
+        metadata_overwrite=True,
+        cloud_host="192.168.3.202:19798",
+    )
+    rule_movie = SyncRule(
+        name="strm 副本",
+        media_dir="/mnt/CloudNAS/115/media/电影",
+        local_dir="/mnt/CloudNAS/strm/media/电影",
+        metadata_overwrite=True,
+        cloud_host="192.168.3.202:19798",
+    )
+    payload.update(build_rule_config(0, rule_tv))
+    payload.update(build_rule_config(1, rule_movie))
+    # 新装默认整理组 / 镜像组：与当前在用配置一致
+    payload.update(
+        build_organize_config(
+            0,
+            OrganizeRule(
+                name="转存",
+                src="/mnt/CloudNAS/115/media/AAA",
+                dst="/mnt/CloudNAS/115/media",
+            ),
+        )
+    )
+    payload.update(
+        build_mirror_config(
+            0,
+            MirrorRule(
+                name="同步删除",
+                path1="/mnt/CloudNAS/strm/media",
+                path2="/mnt/CloudNAS/115/media",
+                path3="/mnt/CloudNAS/115/media/media_回收站",
+            ),
+        )
+    )
     return payload
 
 
@@ -766,3 +802,33 @@ def classify_event(
     if name.startswith("."):
         return None, "internal"
     return None, "whitelist_miss"
+
+
+def humanize_error(text: str) -> str:
+    """把底层异常文本翻译成中文可读提示，并保留原始片段便于排查。"""
+    raw = str(text or "").strip()
+    if not raw:
+        return ""
+    low = raw.lower()
+    friendly = ""
+    if "invalid auth token" in low or "unauthorized" in low or "401" in low:
+        friendly = "CloudDrive2 令牌无效或已过期，请在配置页更新 API 令牌"
+    elif "timed out" in low or "timeout" in low:
+        friendly = "CloudDrive2 请求超时，稍后会自动重试"
+    elif (
+        "connection refused" in low
+        or "connection error" in low
+        or "errno 111" in low
+        or "failed to establish" in low
+        or "name or service not known" in low
+        or "errno -2" in low
+    ):
+        friendly = "无法连接 CloudDrive2，请检查地址与端口"
+    elif "no such file" in low or "errno 2," in low or low.startswith("[errno 2]"):
+        friendly = "路径不存在或已被移除"
+    elif "permission denied" in low or "errno 13" in low:
+        friendly = "没有权限访问该路径"
+    if not friendly:
+        return raw
+    short = raw if len(raw) <= 120 else raw[:120] + "…"
+    return f"{friendly}（{short}）"

@@ -1,10 +1,19 @@
-"""插件页面的 Vuetify JSON 构建：配置表单与详情页。"""
+"""插件页面的 Vuetify JSON 构建：配置表单与详情页。
+
+视觉按设计稿「方案A GitHub 式」落地（2026-12-09）：固定浅色配色、顶部下划线页签、
+白卡面板 + 面板头、KPI 行、表格化双流（方案 3：操作记录 + CD2 通知各一张表）。
+所有选择器限定在 .cd2strm-page / .cd2strm-form 内，不触碰宿主命名空间。
+"""
 
 from __future__ import annotations
 
+import dataclasses
+from datetime import date as _date
 from typing import Any, Dict, List, Optional, Tuple
 
 from .rules import (
+    default_config,
+    humanize_error,
     DEFAULT_LINK_EXTS,
     MAX_MIRROR_RULES,
     MAX_ORGANIZE_RULES,
@@ -43,63 +52,29 @@ PROCESS_MODES = [
 ]
 MOUNT_TYPES = [
     {"title": "cd2", "value": "cd2"},
-    {"title": "alist", "value": "alist"},
-    {"title": "local", "value": "local"},
 ]
 
-# 「连接状态」一行式：跟在「消息与日志」下面，不再占右侧一栏（内联样式为主）
-CONN_LINE_STYLE: Dict[str, Any] = {
-    "display": "flex",
-    "align-items": "center",
-    "flex-wrap": "wrap",
-    "gap": "6px 12px",
-    "padding": "8px 12px",
-    "margin-bottom": "10px",
-    "border": "1px solid rgba(var(--v-theme-on-surface,0,0,0),.14)",
-    "border-radius": "10px",
-    "background": "rgba(var(--v-theme-on-surface,0,0,0),.03)",
-    "font-size": "12px",
-}
-CONN_DOT_STYLE: Dict[str, Any] = {"width": "8px", "height": "8px", "border-radius": "50%", "flex": "0 0 auto"}
-CONN_SEP_STYLE: Dict[str, Any] = {
-    "width": "1px",
-    "height": "14px",
-    "background": "rgba(var(--v-theme-on-surface,0,0,0),.16)",
-}
-
-def _tint(color: str, alpha: float) -> str:
-    """把 #rrggbb 转成 rgba()，用于组头整行的淡色底（明暗主题都能用）。"""
-    value = str(color or "").lstrip("#")
-    if len(value) == 3:
-        value = "".join(ch * 2 for ch in value)
-    try:
-        red, green, blue = (int(value[index : index + 2], 16) for index in (0, 2, 4))
-    except (ValueError, IndexError):
-        return color
-    return f"rgba({red},{green},{blue},{alpha:g})"
-
-
-# 目录组的标识色：每一组一个颜色（左色条 + 序号徽章），方便一眼区分是哪一组；
-# 这组色在明暗主题下都够醒目，且不占用 green/红/橙 的"状态语义"（状态仍由徽章表达）
-GROUP_COLORS = ("#3b82f6", "#8b5cf6", "#06b6d4", "#f59e0b", "#ec4899", "#10b981", "#6366f1", "#14b8a6")
+# 方案A 固定浅色配色（不随宿主明暗切换）
+INK = "#1f2328"
+MUT = "#59636e"
+FAINT = "#818b96"
+OK = "#1a7f37"
+BAD = "#cf222e"
+WARN = "#9a6700"
+LINK = "#0969da"
+SURFACE = "#fff"
+LINE = "#eef1f4"
+BORDER = "#d1d9e0"
+BOX_BORDER = "#e8ebf0"
+HEAD_BG = "#fafbfc"
+SOFT_BG = "#f6f8fa"
 
 # 通知合并：整组最大跨度（秒），避免把同一目录里隔了很久的操作也并成一组
 MERGE_SPAN_LIMIT = 300
 # 通知与操作记录配对时允许的时间错位（秒）：批处理里两边往往交错发生
 PAIR_SLACK = 60
-
-# 通知 / 操作记录容器：固定高度 + 垂直滚动。
-# 用内联样式而不是只靠注入 CSS —— 宿主对注入样式表的支持并不可靠（配置页一直是内联兜底），
-# 内联样式不会被任何样式表规则覆盖，滚动条一定能出来。
-FEED_BOX_STYLE: Dict[str, Any] = {
-    "max-height": "420px",
-    "overflow-y": "auto",
-    # 不要写 overscroll-behavior:contain —— 那会拦住滚动接力：
-    # 光标停在框里、框滚到底后整页就再也滚不动（用户实测"鼠标在左侧无法滚动窗口"）
-    "padding": "4px 8px",
-    "border": "1px solid rgba(var(--v-theme-on-surface,0,0,0),.10)",
-    "border-radius": "8px",
-}
+# 日志时间戳只到 MM-DD：超过这个秒数就算「未来」，判定为上一年的记录（跨年兜底）
+_FUTURE_SKEW_SECONDS = 259200
 
 # 合并时间窗的可选值（与 rules.NOTIFY_MERGE_WINDOWS 保持一致）
 MERGE_WINDOW_ITEMS = [
@@ -111,211 +86,162 @@ MERGE_WINDOW_ITEMS = [
 
 
 def _text_node(
-    value: str, css: str = "text-body-2", style: Optional[Dict[str, Any]] = None
+    value: str, css: str = "", style: Optional[Dict[str, Any]] = None
 ) -> Dict[str, Any]:
-    """构造一个纯文本节点。"""
-    props: Dict[str, Any] = {"class": css}
+    """构造一个纯文本 span。"""
+    props: Dict[str, Any] = {}
+    if css:
+        props["class"] = css
     if style:
         props["style"] = style
     return {"component": "span", "props": props, "text": value}
 
 
-# 注入到插件页面的受控样式（B 紧凑日志表）：所有选择器都限定在 .cd2strm-page 内，避免影响其它页面。
+# 详情页受控样式：全部限定在 .cd2strm-page 内。
 PAGE_CSS = """
-.cd2strm-page{font-size:13px}
-.cd2strm-page .cd2strm-panel,details.cd2strm-group{border:1px solid rgba(var(--v-theme-on-surface,0,0,0),.14);
-border-radius:8px;margin-bottom:10px;overflow:hidden}
-.cd2strm-page .cd2strm-phead{display:flex;align-items:center;flex-wrap:wrap;gap:4px 8px;padding:8px 14px 8px 12px;font-size:13px;font-weight:600;
-background:rgba(var(--v-theme-on-surface,0,0,0),.03);border-bottom:1px solid rgba(var(--v-theme-on-surface,0,0,0),.10)}
-details.cd2strm-group>summary.cd2strm-phead{cursor:pointer;list-style:none}
-details.cd2strm-group>summary.cd2strm-phead::-webkit-details-marker{display:none}
-details.cd2strm-group>summary.cd2strm-phead::before{content:"\\25BE";font-size:10px;opacity:.5}
-details.cd2strm-group:not([open])>summary.cd2strm-phead::before{content:"\\25B8"}
-.cd2strm-page .cd2strm-stripe{width:4px;align-self:stretch;border-radius:2px;margin:-8px 2px -8px -12px;
-background:rgb(var(--v-theme-success,46,125,50))}
-.cd2strm-page .cd2strm-stripe.warn{background:rgb(var(--v-theme-warning,237,108,2))}
-.cd2strm-page .cd2strm-stripe.bad{background:rgb(var(--v-theme-error,198,40,40))}
-.cd2strm-page .cd2strm-sp{flex:1 1 auto;min-width:0}
-.cd2strm-page .cd2strm-idx{font-size:11px;font-weight:700;letter-spacing:.04em;opacity:.65}
-.cd2strm-page .cd2strm-meta{font-size:11.5px;font-weight:400;opacity:.6;font-family:ui-monospace,Menlo,Consolas,monospace;
-min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.cd2strm-page .cd2strm-pbody{padding:10px 12px}
-.cd2strm-page .cd2strm-sub{padding:0;margin-top:6px}
-.cd2strm-page details.cd2strm-group>.cd2strm-sub{padding:10px 12px;margin-top:0}
-.cd2strm-page .cd2strm-paths{display:grid;grid-template-columns:1fr;gap:2px;margin:0 0 8px}
-.cd2strm-page .cd2strm-path{display:grid;grid-template-columns:58px minmax(0,1fr);gap:6px;align-items:baseline}
-.cd2strm-page .cd2strm-path .l{font-size:10.5px;opacity:.6}
-.cd2strm-page .cd2strm-path .v{font-family:ui-monospace,Menlo,Consolas,monospace;font-size:12px;
-white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.cd2strm-page .cd2strm-kpis{display:grid;grid-template-columns:repeat(8,minmax(0,1fr));margin:10px 0;
-border:1px solid rgba(var(--v-theme-on-surface,0,0,0),.12);border-radius:6px;overflow:hidden}
-.cd2strm-page .cd2strm-kpis.k4{grid-template-columns:repeat(4,minmax(0,1fr))}
-.cd2strm-page .cd2strm-kpi{padding:6px 9px;border-right:1px solid rgba(var(--v-theme-on-surface,0,0,0),.12)}
-.cd2strm-page .cd2strm-kpi:last-child{border-right:none}
-.cd2strm-page .cd2strm-kpi .n{font-size:15px;font-weight:600;line-height:1.25}
-.cd2strm-page .cd2strm-kpi .l{font-size:10.5px;opacity:.6;white-space:nowrap;margin-top:1px}
-.cd2strm-page .cd2strm-kpi.muted .n{opacity:.6}
-.cd2strm-page .cd2strm-kpi.bad .n{color:rgb(var(--v-theme-error,198,40,40))}
-.cd2strm-page .cd2strm-kpi.ok .n{color:rgb(var(--v-theme-success,46,125,50))}
-.cd2strm-page .cd2strm-progress{margin:8px 0 2px}
-.cd2strm-page .cd2strm-hint{font-size:11.5px;opacity:.65;margin-top:6px}
-.cd2strm-page .cd2strm-alert{display:flex;gap:8px;align-items:center;font-size:12px;margin-top:10px;
-padding:6px 9px;border-radius:6px;border:1px solid rgba(var(--v-theme-warning,237,108,2),.4);
-background:rgba(var(--v-theme-warning,237,108,2),.10)}
-.cd2strm-page .cd2strm-alert.bad{border-color:rgba(var(--v-theme-error,198,40,40),.4);
-background:rgba(var(--v-theme-error,198,40,40),.10)}
-.cd2strm-page .cd2strm-btns{display:flex;gap:6px;justify-content:flex-end;flex-wrap:wrap;margin-top:10px}
-details.cd2strm-fold{border-top:1px solid rgba(var(--v-theme-on-surface,0,0,0),.10);margin-top:10px;padding-top:8px}
-details.cd2strm-fold>summary{list-style:none;cursor:pointer;display:flex;align-items:center;gap:6px;
-font-size:12.5px;font-weight:600;opacity:.85}
-details.cd2strm-fold>summary::-webkit-details-marker{display:none}
-details.cd2strm-fold>summary::before{content:"\\25B8";font-size:9px;opacity:.55}
-details.cd2strm-fold[open]>summary::before{content:"\\25BE"}
-details.cd2strm-fold.cd2strm-group>summary{flex-wrap:wrap;row-gap:4px;padding:8px 12px}
-.cd2strm-page .cd2strm-tr{display:grid;align-items:center;gap:8px;padding:4px 0;font-size:12px;
-border-bottom:1px solid rgba(var(--v-theme-on-surface,0,0,0),.08)}
-.cd2strm-page .cd2strm-tr:last-child{border-bottom:none}
-.cd2strm-page .cd2strm-tr.th{border-bottom:1px solid rgba(var(--v-theme-on-surface,0,0,0),.14)}
-.cd2strm-page .cd2strm-tr.th .h{font-size:10.5px;font-weight:600;letter-spacing:.04em;text-transform:uppercase;opacity:.5}
-.cd2strm-page .cd2strm-tr.ev{grid-template-columns:max-content max-content minmax(0,1fr) max-content}
-.cd2strm-page .cd2strm-tr.rec{grid-template-columns:max-content max-content minmax(0,1fr) minmax(0,1.2fr);
-align-items:start}
-.cd2strm-page .cd2strm-tr.org{grid-template-columns:max-content max-content max-content minmax(0,1.7fr) minmax(0,0.9fr);
-align-items:center}
-.cd2strm-page .cd2strm-tr.ign{grid-template-columns:max-content max-content minmax(0,1fr) minmax(0,1fr) max-content}
-.cd2strm-page .cd2strm-menu{display:flex;flex-wrap:wrap;gap:6px;margin-bottom:8px}
-/* 「消息与日志」区：全页共用的操作区（文字按钮，不做悬停说明，避免遮挡与横向溢出） */
-.cd2strm-page .cd2strm-msglog{display:flex;align-items:center;flex-wrap:wrap;gap:8px;
-padding:8px 12px;margin-bottom:10px;border:1px solid rgba(var(--v-theme-on-surface,0,0,0),.14);
-border-radius:8px;background:rgba(var(--v-theme-on-surface,0,0,0),.03)}
-.cd2strm-page .cd2strm-msglog .cd2strm-mtitle{font-size:13px;font-weight:600}
-.cd2strm-page .cd2strm-msglog .cd2strm-stripe{width:4px;height:14px;border-radius:2px;margin:0;
-align-self:center;background:rgb(var(--v-theme-primary,103,80,164))}
-.cd2strm-page .cd2strm-t{font-family:ui-monospace,Menlo,Consolas,monospace;font-size:11.5px;opacity:.65;white-space:nowrap}
-.cd2strm-page .cd2strm-pth{font-family:ui-monospace,Menlo,Consolas,monospace;font-size:11.5px;
-white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.cd2strm-page .cd2strm-r{display:flex;align-items:center;gap:4px;justify-content:flex-end}
-.cd2strm-page .cd2strm-s{font-size:12px;overflow:hidden;text-overflow:ellipsis}
-.cd2strm-page .cd2strm-fl{display:flex;flex-direction:column;gap:1px;min-width:0}
-.cd2strm-page .cd2strm-ok{color:rgb(var(--v-theme-success,46,125,50))}
-.cd2strm-page .cd2strm-st{font-size:11px;font-weight:600;white-space:nowrap}
-.cd2strm-page .cd2strm-st.ok{color:rgb(var(--v-theme-success,46,125,50))}
-.cd2strm-page .cd2strm-st.skip{opacity:.6}
-.cd2strm-page .cd2strm-st.bad{color:rgb(var(--v-theme-error,198,40,40))}
-.cd2strm-page .cd2strm-res{font-family:ui-monospace,Menlo,Consolas,monospace;font-size:11.5px;opacity:.8;
-max-width:300px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.cd2strm-page .cd2strm-bad{color:rgb(var(--v-theme-error,198,40,40))}
-.cd2strm-page .cd2strm-skip{color:rgba(var(--v-theme-on-surface,0,0,0),.55)}
-.cd2strm-page .cd2strm-chip{display:inline-block;border-radius:999px;padding:0 8px;font-size:11px;line-height:18px;
-vertical-align:middle;white-space:nowrap;background:rgba(var(--v-theme-on-surface,0,0,0),.07);opacity:.75}
-.cd2strm-page .cd2strm-chip.primary{background:rgba(var(--v-theme-primary,103,80,164),.14);
-color:rgb(var(--v-theme-primary,103,80,164));opacity:1}
-.cd2strm-page .cd2strm-chip.info{background:rgba(var(--v-theme-info,2,119,189),.14);
-color:rgb(var(--v-theme-info,2,119,189));opacity:1}
-.cd2strm-page .cd2strm-chip.success{background:rgba(var(--v-theme-success,46,125,50),.14);
-color:rgb(var(--v-theme-success,46,125,50));opacity:1}
-.cd2strm-page .cd2strm-chip.error,.cd2strm-page .cd2strm-chip.bad{background:rgba(var(--v-theme-error,198,40,40),.14);
-color:rgb(var(--v-theme-error,198,40,40));opacity:1}
-.cd2strm-page .cd2strm-chip.warn{background:rgba(var(--v-theme-warning,237,108,2),.16);
-color:rgb(var(--v-theme-warning,237,108,2));opacity:1}
-.cd2strm-page .cd2strm-chip.grey{background:rgba(var(--v-theme-on-surface,0,0,0),.07);opacity:.7}
-.cd2strm-page .cd2strm-count{font-size:11px;opacity:.6}
-.cd2strm-page .cd2strm-pager{display:flex;align-items:center;justify-content:flex-end;gap:6px;flex-wrap:wrap;
-margin-top:12px;font-size:12px}
-.cd2strm-page .cd2strm-pager .lab{opacity:.6}
-.cd2strm-page .cd2strm-pager .size{padding:1px 7px;border-radius:6px;cursor:pointer;opacity:.7}
-.cd2strm-page .cd2strm-pager .size.on{background:rgba(var(--v-theme-primary,103,80,164),.14);
-color:rgb(var(--v-theme-primary,103,80,164));font-weight:600;opacity:1}
-.cd2strm-page .cd2strm-pager .nav{border:1px solid rgba(var(--v-theme-on-surface,0,0,0),.16);
-border-radius:6px;padding:0 8px;cursor:pointer}
-.cd2strm-page .cd2strm-pager .pos{opacity:.6}
-.cd2strm-page .cd2strm-enable-head{display:inline-flex;align-items:center;flex:0 0 auto;margin-left:8px}
+.cd2strm-page{font:14px/1.45 -apple-system,"Segoe UI","Microsoft YaHei",sans-serif;color:#1f2328;
+background:#edf0f4;background-image:radial-gradient(48vw 30vw at 90% -8%,#e2e8f1,transparent 60%),radial-gradient(42vw 28vw at -8% 0%,#e6ebf3,transparent 55%);
+margin:-16px -16px 0;padding:0 26px 28px;letter-spacing:normal;-webkit-font-smoothing:antialiased}
+.cd2strm-page,.cd2strm-page *,.cd2strm-page *::before,.cd2strm-page *::after{box-sizing:border-box}
+.cd2strm-page .mono{font-family:ui-monospace,SFMono-Regular,Consolas,monospace;font-size:12px}
+.cd2strm-page a{color:#0969da;text-decoration:none}
+.cd2strm-page ::selection{background:#b6d8f5}
+/* 顶部：品牌 + 下划线页签（GitHub 式，全宽白栏 + 阴影） */
+.cd2strm-page .cd2strm-top{background:#fff;border-bottom:1px solid #e6e9ee;box-shadow:0 8px 24px -18px rgba(31,35,40,.4);
+display:flex;align-items:center;gap:12px;flex-wrap:wrap;margin:0 -26px;padding:0 26px}
+.cd2strm-page .cd2strm-brand{font-weight:700;font-size:15px;padding:9px 0}
+.cd2strm-page .cd2strm-brand small{font-weight:400;color:#59636e;font-size:11px;margin-left:8px}
+.cd2strm-page .cd2strm-tabs{display:flex;gap:2px;margin-left:auto;flex-wrap:wrap}
+.cd2strm-page .cd2strm-tab{padding:8px 12px;font-size:13px;color:#59636e;border-bottom:2px solid transparent;cursor:pointer}
+.cd2strm-page .cd2strm-tab:hover{color:#1f2328}
+.cd2strm-page .cd2strm-tab.on{color:#1f2328;font-weight:600;border-bottom-color:#fd8c73}
+.cd2strm-page .v-btn.cd2strm-tab{height:auto;min-height:0;border-radius:0;padding:8px 12px;font-size:13px;
+font-weight:400;letter-spacing:0;text-transform:none;color:#59636e;background:transparent;
+border-bottom:2px solid transparent;box-shadow:none;text-decoration:none}
+.cd2strm-page .v-btn.cd2strm-tab .v-btn__overlay{opacity:0}
+.cd2strm-page .v-btn.cd2strm-tab .v-btn__content{font-size:13px;letter-spacing:0}
+.cd2strm-page .v-btn.cd2strm-tab:hover{color:#1f2328;background:transparent}
+.cd2strm-page .v-btn.cd2strm-tab.on{color:#1f2328;font-weight:600;border-bottom-color:#fd8c73}
+/* 子标题栏（居中 1220） */
+.cd2strm-page .cd2strm-subbar{max-width:1220px;margin:0 auto;padding:14px 0 0;display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+.cd2strm-page .cd2strm-subbar h1{font-size:20px;margin:0;font-weight:700;letter-spacing:-.01em}
+.cd2strm-page .cd2strm-subbar .sp{flex:1}
+.cd2strm-page .cd2strm-meta{font-size:12px;color:#59636e}
+/* 按钮：GitHub 式描边小按钮（.btn.sm：2px 8px / 11px） */
+.cd2strm-page .cd2strm-btn{display:inline-flex;align-items:center;gap:6px;border:1px solid #d1d9e0;background:#f6f8fa;border-radius:6px;padding:2px 8px;font-size:11px;font-weight:600;color:#1f2328;cursor:pointer;line-height:18px}
+.cd2strm-page .cd2strm-btn:hover{background:#eef1f4;border-color:#afb8c1}
+.cd2strm-page .cd2strm-btn.pri{background:#1f883d;border-color:#1f883d;color:#fff}
+.cd2strm-page .cd2strm-btn.pri:hover{background:#1a7f37}
+.cd2strm-page .cd2strm-btn.dan{color:#cf222e}
+.cd2strm-page .cd2strm-btn.dan:hover{background:#ffebe9;border-color:#cf222e}
+.cd2strm-page .cd2strm-btn.armed{background:#ffebe9;border-color:#cf222e;color:#cf222e;border-style:dashed}
+/* VBtn 版按钮（详情页接口按钮）:抹掉 Vuetify 视觉,套 GitHub 描边样式；color 用 !important 压住 Vuetify plain 变体的主题色 */
+.cd2strm-page .v-btn.cd2strm-btn,.cd2strm-page .v-btn.cd2strm-pg{height:auto;min-height:0;border-radius:6px;
+padding:2px 8px;font-size:11px;font-weight:600;letter-spacing:0;text-transform:none;background:#f6f8fa!important;
+color:#1f2328!important;border:1px solid #d1d9e0;box-shadow:none;text-decoration:none;line-height:18px}
+.cd2strm-page .v-btn.cd2strm-btn .v-btn__content,.cd2strm-page .v-btn.cd2strm-pg .v-btn__content{font-size:11px;font-weight:600;letter-spacing:0;line-height:18px;color:inherit}
+.cd2strm-page .v-btn.cd2strm-btn:hover,.cd2strm-page .v-btn.cd2strm-pg:hover{background:#eef1f4!important;border-color:#afb8c1}
+.cd2strm-page .v-btn.cd2strm-btn .v-btn__overlay,.cd2strm-page .v-btn.cd2strm-pg .v-btn__overlay{opacity:0}
+.cd2strm-page .v-btn.cd2strm-btn.pri{background:#1f883d!important;border-color:#1f883d;color:#fff!important}
+.cd2strm-page .v-btn.cd2strm-btn.pri:hover{background:#1a7f37!important}
+.cd2strm-page .v-btn.cd2strm-btn.dan{color:#cf222e!important}
+.cd2strm-page .v-btn.cd2strm-btn.dan:hover{background:#ffebe9!important;border-color:#cf222e}
+.cd2strm-page .v-btn.cd2strm-btn.armed{background:#ffebe9!important;border-color:#cf222e;color:#cf222e!important;border-style:dashed}
+.cd2strm-page .v-btn.cd2strm-pg.on{background:#0969da!important;color:#fff!important;border-color:#0969da}
+.cd2strm-page .v-btn.cd2strm-btn.dan{color:#cf222e}
+.cd2strm-page .v-btn.cd2strm-btn.dan:hover{background:#ffebe9;border-color:#cf222e}
+.cd2strm-page .v-btn.cd2strm-btn.armed{background:#ffebe9;border-color:#cf222e;color:#cf222e;border-style:dashed}
+.cd2strm-page .v-btn.cd2strm-pg{padding:1px 8px;font-size:12px}
+.cd2strm-page .v-btn.cd2strm-pg.on{background:#0969da;border-color:#0969da;color:#fff;font-weight:600}
+/* 标签：灰底文字 + 状态圆点 */
+.cd2strm-page .cd2strm-lbl{display:inline-flex;align-items:center;gap:5px;border:1px solid #d1d9e0;background:#eff2f5;border-radius:999px;padding:0 8px;font-size:11.5px;font-weight:600;color:#59636e}
+.cd2strm-page .cd2strm-lbl .dt{width:7px;height:7px;border-radius:50%;background:#818b96}
+.cd2strm-page .cd2strm-lbl .dt.ok{background:#1a7f37}.cd2strm-page .cd2strm-lbl .dt.bad{background:#cf222e}.cd2strm-page .cd2strm-lbl .dt.warn{background:#9a6700}.cd2strm-page .cd2strm-lbl .dt.off{background:#d1d9e0}
+.cd2strm-page .cd2strm-lbl:has(.dt.ok){background:#f6ffed;color:#389e0d;border-color:#b7eb8f}
+.cd2strm-page .cd2strm-lbl:has(.dt.warn){background:#fffbe6;color:#d48806;border-color:#ffe58f}
+.cd2strm-page .cd2strm-lbl:has(.dt.bad){background:#fff1f0;color:#cf1322;border-color:#ffccc7}
+.cd2strm-page .txt-ok{color:#1a7f37}.cd2strm-page .txt-bad{color:#cf222e}.cd2strm-page .txt-mut{color:#59636e}
+/* 面板（悬浮卡片：阴影 + hover 抬升 + 居中 1220） */
+.cd2strm-page .cd2strm-box{background:#fff;border:1px solid #e8ebf0;border-radius:12px;margin:0 auto 16px;max-width:1220px;overflow:hidden;
+box-shadow:0 1px 2px rgba(31,35,40,.05),0 14px 34px -18px rgba(31,35,40,.35);
+transition:transform .22s cubic-bezier(.2,.8,.2,1),box-shadow .22s}
+.cd2strm-page .cd2strm-box:hover{transform:translateY(-2px);box-shadow:0 2px 5px rgba(31,35,40,.07),0 22px 46px -20px rgba(31,35,40,.45)}
+.cd2strm-page .cd2strm-box-hd{display:flex;align-items:center;gap:10px;padding:11px 16px;background:#fafbfc;border-bottom:1px solid #e8ebf0;flex-wrap:wrap}
+.cd2strm-page .cd2strm-box-hd b{font-size:14.5px;font-weight:650}
+.cd2strm-page .cd2strm-box-hd .sp{flex:1}
+.cd2strm-page .cd2strm-box-hd .r{font-size:12px;color:#59636e}
+.cd2strm-page .cd2strm-box-bd{padding:14px}
+.cd2strm-page .cd2strm-box-bd.p0{padding:0}
+/* 折叠面板（目录组，悬浮卡片；展开=focus 强调） */
+.cd2strm-page details.cd2strm-fold{background:#fff;border:1px solid #e8ebf0;border-radius:12px;margin:0 auto 16px;max-width:1220px;overflow:hidden;
+box-shadow:0 1px 2px rgba(31,35,40,.05),0 14px 34px -18px rgba(31,35,40,.35);
+transition:transform .22s cubic-bezier(.2,.8,.2,1),box-shadow .22s}
+.cd2strm-page details.cd2strm-fold:hover{transform:translateY(-2px);box-shadow:0 2px 5px rgba(31,35,40,.07),0 22px 46px -20px rgba(31,35,40,.45)}
+.cd2strm-page details.cd2strm-fold[open]{box-shadow:0 2px 4px rgba(31,35,40,.06),0 28px 58px -24px rgba(31,35,40,.55)}
+.cd2strm-page details.cd2strm-fold[open]:hover{box-shadow:0 3px 6px rgba(31,35,40,.08),0 34px 64px -24px rgba(31,35,40,.6)}
+.cd2strm-page details.cd2strm-fold[open]>summary{background:#f0f5fb}
+.cd2strm-page details.cd2strm-fold[open] .cd2strm-kpi b{font-size:clamp(16px,2.4vw,21px)}
+.cd2strm-page details.cd2strm-fold>summary{list-style:none;cursor:pointer;display:flex;align-items:center;gap:10px;padding:11px 16px;background:#fafbfc;border-bottom:1px solid #e8ebf0;flex-wrap:wrap;transition:background .2s}
+.cd2strm-page details.cd2strm-fold:not([open])>summary{border-bottom:0}
+.cd2strm-page details.cd2strm-fold>summary::-webkit-details-marker{display:none}
+.cd2strm-page details.cd2strm-fold>summary .ar{display:inline-block;width:14px;color:#818b96;font-size:11px;transition:transform .15s}
+.cd2strm-page details.cd2strm-fold[open]>summary .ar{transform:rotate(90deg)}
+.cd2strm-page details.cd2strm-fold>summary b{font-size:14.5px;font-weight:650}
+.cd2strm-page details.cd2strm-fold>summary .sp{flex:1}
+.cd2strm-page details.cd2strm-fold>summary .r{font-size:12px;color:#59636e}
+/* 表格（div 网格伪表格） */
+.cd2strm-page .cd2strm-table{font-size:13px}
+.cd2strm-page .cd2strm-tr:last-child{border-bottom:0}
+.cd2strm-page .cd2strm-tr:not(.th):hover{background:#f6f8fa}
+.cd2strm-page .path{font-family:ui-monospace,Consolas,monospace;font-size:11.5px;color:#1f2328;word-break:break-all}
+.cd2strm-page .sub{font-size:11.5px;color:#818b96}
+.cd2strm-page .tcell{font-family:ui-monospace,Consolas,monospace;font-size:11.5px;color:#59636e;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+/* KPI 行 */
+.cd2strm-page .cd2strm-kpis{display:grid;grid-template-columns:repeat(8,1fr);border-bottom:1px solid #eef1f4}
+.cd2strm-page .cd2strm-kpi{padding:10px 14px;border-right:1px solid #eef1f4;min-width:0;overflow:hidden}
+.cd2strm-page .cd2strm-kpi:last-child{border-right:0}
+.cd2strm-page .cd2strm-kpi span{display:block;font-size:11px;color:#59636e;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.cd2strm-page .cd2strm-kpi b{font-size:clamp(15px,2.2vw,19px);font-weight:650;font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
+/* 进度条 */
+.cd2strm-page .cd2strm-prog{height:6px;background:#eef1f4;border-radius:99px;overflow:hidden}
+.cd2strm-page .cd2strm-prog i{display:block;height:100%;width:100%;background:#1677ff;border-radius:99px;animation:cd2strm-run 1.2s ease-in-out infinite}
+@keyframes cd2strm-run{0%{opacity:.55}50%{opacity:1}100%{opacity:.55}}
+/* 分页条 */
+.cd2strm-page .cd2strm-pgr{display:flex;gap:6px;align-items:center;justify-content:flex-end;padding:8px 14px;font-size:12px;color:#59636e;border-top:1px solid #eef1f4;background:#f6f8fa;flex-wrap:wrap}
+.cd2strm-page .cd2strm-pg{border:1px solid #d1d9e0;background:#fff;border-radius:6px;padding:1px 8px;font-size:12px;color:#1f2328;cursor:pointer}
+.cd2strm-page .cd2strm-pg.on{background:#0969da;border-color:#0969da;color:#fff;font-weight:600}
+.cd2strm-page .cd2strm-empty{padding:22px;text-align:center;color:#818b96;font-size:12.5px}
+/* 类型小徽标 */
+.cd2strm-page .k{display:inline-flex;align-items:center;border-radius:4px;padding:0 7px;font-size:10.5px;font-weight:600;white-space:nowrap}
+.cd2strm-page .k.new{background:#f6ffed;color:#389e0d;border:1px solid #b7eb8f}
+.cd2strm-page .k.mod,.cd2strm-page .k.evt{background:rgba(22,119,255,.08);color:#0958d9;border:1px solid rgba(22,119,255,.35)}
+.cd2strm-page .k.del{background:#fff1f0;color:#cf1322;border:1px solid #ffccc7}
+.cd2strm-page .k.warn{background:#fffbe6;color:#d48806;border:1px solid #ffe58f}
+.cd2strm-page .k.skip,.cd2strm-page .k.man,.cd2strm-page .k.grey{background:#fafafa;color:#8c8c8c;border:1px solid #e0e0e0}
+.cd2strm-page .idx{font:700 11px ui-monospace,Consolas;color:#0550ae;background:#ddf4ff;border:1px solid #a8d8f5;border-radius:5px;padding:1px 7px;flex:none}
+/* 开关：GitHub 式 36×22 圆角开关，16px 滑块 */
+.cd2strm-page .cd2strm-sw{display:inline-block;position:relative;width:36px;height:22px;vertical-align:middle;flex:none}
+.cd2strm-page .cd2strm-sw .v-selection-control{min-height:22px!important}
+.cd2strm-page .cd2strm-sw .v-selection-control__wrapper{width:36px;height:22px}
+.cd2strm-page .cd2strm-sw .v-selection-control__input{transform:scale(.9)}
+.cd2strm-page .cd2strm-sw .v-selection-control__input:before{opacity:0}
+.cd2strm-page .cd2strm-sw .v-switch__track{background:#818b96;opacity:1;height:22px;width:36px;border-radius:999px}
+.cd2strm-page .cd2strm-sw .v-switch__thumb{background:#fff;height:16px;width:16px;top:3px;box-shadow:0 1px 2px rgba(0,0,0,.15)}
+.cd2strm-page .cd2strm-sw .v-selection-control--dirty .v-switch__track{background:#1f883d}
+.cd2strm-page .cd2strm-enable-head{display:inline-flex;align-items:center;flex:0 0 auto}
 .cd2strm-page .cd2strm-enable-head .v-switch{margin:0}
-.cd2strm-page .cd2strm-enable-head .v-selection-control--density-compact{--v-selection-control-size:22px}
-.cd2strm-page .cd2strm-tr.mir{grid-template-columns:max-content max-content max-content minmax(0,1.7fr) minmax(0,0.9fr)}
-@media (max-width:900px){
-.cd2strm-page .cd2strm-kpis{grid-template-columns:repeat(4,minmax(0,1fr))}
-.cd2strm-page .cd2strm-tr.ev{grid-template-columns:max-content max-content minmax(0,1fr) max-content}
-.cd2strm-page .cd2strm-tr.rec{grid-template-columns:max-content max-content minmax(0,1fr)}
-.cd2strm-page .cd2strm-tr.org{grid-template-columns:max-content max-content max-content minmax(0,1.7fr) minmax(0,0.9fr)}
-.cd2strm-page .cd2strm-tr.ign{grid-template-columns:max-content max-content minmax(0,1fr) minmax(0,1fr) max-content}
-.cd2strm-page .cd2strm-tr.mir{grid-template-columns:max-content max-content max-content minmax(0,1fr) minmax(0,0.9fr)}
-}
-/* ===== C 布局（活动流 + 常驻侧栏）：只新增类名，不改动配置页与整理/镜像视图既有类 ===== */
-.cd2strm-page .cd2strm-dot{width:8px;height:8px;border-radius:50%;flex:0 0 auto;
-background:rgba(var(--v-theme-on-surface,0,0,0),.30)}
-.cd2strm-page .cd2strm-dot.ok{background:rgb(var(--v-theme-success,46,125,50))}
-.cd2strm-page .cd2strm-dot.bad{background:rgb(var(--v-theme-error,198,40,40))}
-.cd2strm-page .cd2strm-scard code{font-family:ui-monospace,Menlo,Consolas,monospace;
-font-size:11px;padding:1px 6px;border-radius:6px;background:rgba(var(--v-theme-on-surface,0,0,0),.07)}
-.cd2strm-page .cd2strm-main{min-width:0}
-.cd2strm-page .cd2strm-adr{display:inline-flex;align-items:center;gap:6px}
-/* 活动流：时间线行（时间 / 轴 / 内容） */
-.cd2strm-page .cd2strm-fsec{border-top:1px solid rgba(var(--v-theme-on-surface,0,0,0),.10);margin-top:10px;padding-top:7px}
-.cd2strm-page .cd2strm-fhead{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:2px}
-.cd2strm-page .cd2strm-fh{font-size:12.5px;font-weight:600;opacity:.85}
-.cd2strm-page .cd2strm-feed{padding-top:2px}
-.cd2strm-page .cd2strm-fi{display:grid;grid-template-columns:82px 12px minmax(0,1fr);gap:8px;padding:5px 0}
-.cd2strm-page .cd2strm-fi .tm{font-family:ui-monospace,Menlo,Consolas,monospace;font-size:11px;opacity:.55;
-padding-top:2px;white-space:nowrap}
-.cd2strm-page .cd2strm-fi .rail{position:relative;display:flex;justify-content:center}
-.cd2strm-page .cd2strm-fi .rail .dot{width:8px;height:8px;border-radius:50%;margin-top:5px;
-background:rgb(var(--v-theme-primary,103,80,164))}
-.cd2strm-page .cd2strm-fi .rail::before{content:"";position:absolute;top:14px;bottom:-7px;width:1px;
-background:rgba(var(--v-theme-on-surface,0,0,0),.13)}
-.cd2strm-page .cd2strm-fi:last-child .rail::before{display:none}
-.cd2strm-page .cd2strm-fi.ok .rail .dot{background:rgb(var(--v-theme-success,46,125,50))}
-.cd2strm-page .cd2strm-fi.bad .rail .dot{background:rgb(var(--v-theme-error,198,40,40))}
-.cd2strm-page .cd2strm-fi.skip .rail .dot{background:rgba(var(--v-theme-on-surface,0,0,0),.30)}
-.cd2strm-page .cd2strm-fi.run .rail .dot{background:rgb(var(--v-theme-warning,237,108,2))}
-.cd2strm-page .cd2strm-fi .bd{min-width:0}
-.cd2strm-page .cd2strm-fi .top{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
-.cd2strm-page .cd2strm-fi .nm{font-size:13px;font-weight:600;min-width:0;max-width:100%;
-overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.cd2strm-page .cd2strm-fi .dr{font-family:ui-monospace,Menlo,Consolas,monospace;font-size:11px;opacity:.5;
-margin-top:1px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.cd2strm-page .cd2strm-fi .mt{display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-top:2px;font-size:11.5px}
-.cd2strm-page .cd2strm-fi .files{margin-top:1px}
-@media (max-width:1000px){
-.cd2strm-page .cd2strm-fi{grid-template-columns:66px 12px minmax(0,1fr)}
-}
-/* ===== 通知合并（方案 A）：同目录 + 同类型的相邻通知折叠成一条聚合行 ===== */
-.cd2strm-page details.cd2strm-gwrap{margin:2px 0}
-.cd2strm-page details.cd2strm-gwrap>summary{list-style:none;cursor:pointer;display:grid;
-grid-template-columns:82px 12px minmax(0,1fr);gap:8px;padding:5px 0}
-.cd2strm-page details.cd2strm-gwrap>summary::-webkit-details-marker{display:none}
-.cd2strm-page details.cd2strm-gwrap>summary .tm{font-family:ui-monospace,Menlo,Consolas,monospace;
-font-size:11px;opacity:.55;padding-top:2px;white-space:nowrap}
-.cd2strm-page details.cd2strm-gwrap>summary .rail{position:relative;display:flex;justify-content:center}
-.cd2strm-page details.cd2strm-gwrap>summary .rail .dot{width:9px;height:9px;border-radius:3px;
-margin-top:5px;background:rgb(var(--v-theme-warning,237,108,2))}
-.cd2strm-page details.cd2strm-gwrap>summary .rail::before{content:"";position:absolute;top:14px;bottom:-7px;
-width:1px;background:rgba(var(--v-theme-on-surface,0,0,0),.13)}
-.cd2strm-page details.cd2strm-gwrap:last-child>summary .rail::before{display:none}
-.cd2strm-page .cd2strm-gsum{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
-.cd2strm-page .cd2strm-gsum .nm{font-size:13px;font-weight:600;min-width:0;
-overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.cd2strm-page .cd2strm-gsum .cnt{font-size:12px;opacity:.75;white-space:nowrap}
-/* 展开/收起提示挂在 .mt 里（不是 .cd2strm-gsum）：按 details[open] 切换，只显示一个 */
-.cd2strm-page details.cd2strm-gwrap>summary .chev{margin-left:auto;font-size:10.5px;opacity:.55;
-white-space:nowrap}
-.cd2strm-page details.cd2strm-gwrap>summary .cd2strm-gopen{display:none}
-.cd2strm-page details.cd2strm-gwrap[open]>summary .cd2strm-gopen{display:inline}
-.cd2strm-page details.cd2strm-gwrap[open]>summary .cd2strm-gclosed{display:none}
-.cd2strm-page details.cd2strm-gwrap .cd2strm-gdet{margin:2px 0 6px 102px;padding-left:10px;
-border-left:1px dashed rgba(var(--v-theme-on-surface,0,0,0),.16)}
-.cd2strm-page details.cd2strm-gwrap .cd2strm-gdet .cd2strm-fi{padding:4px 0}
-/* 通知与操作记录：固定高度 + 垂直滚动条（内联样式为主，这里是增强）*/
-.cd2strm-page .cd2strm-fsec .cd2strm-feed{max-height:420px;overflow-y:auto;
-padding-right:4px;scrollbar-width:thin}
-.cd2strm-page .cd2strm-fsec .cd2strm-feed::-webkit-scrollbar{width:8px}
-.cd2strm-page .cd2strm-fsec .cd2strm-feed::-webkit-scrollbar-thumb{
-background:rgba(var(--v-theme-on-surface,0,0,0),.22);border-radius:4px}
-.cd2strm-page .cd2strm-fsec .cd2strm-feed::-webkit-scrollbar-track{
-background:rgba(var(--v-theme-on-surface,0,0,0),.05);border-radius:4px}
-/* 通知 ↔ 操作记录 的对应提示 */
-.cd2strm-page .cd2strm-link{font-size:11.5px;color:rgb(var(--v-theme-primary,103,80,164));opacity:.9;
-font-family:ui-monospace,Menlo,Consolas,monospace;white-space:nowrap}
+.cd2strm-page .cd2strm-enable-head .v-selection-control{--v-selection-control-size:22px}
+.cd2strm-page .cd2strm-enable-head .v-switch__track{background:#818b96;opacity:1}
+.cd2strm-page .cd2strm-enable-head .v-selection-control--dirty .v-switch__track{background:#1f883d;opacity:1}
+/* 读屏副本 + 焦点环 */
+.cd2strm-page .cd2strm-sr{position:absolute;width:1px;height:1px;margin:-1px;padding:0;overflow:hidden;clip-path:inset(50%);white-space:nowrap;border:0}
+.cd2strm-page [tabindex]:focus-visible,.cd2strm-page summary:focus-visible{outline:2px solid #0969da;outline-offset:2px;border-radius:4px}
+.cd2strm-page .cd2strm-gwrap{margin-top:4px;min-width:0}
+.cd2strm-page .cd2strm-gwrap>summary{cursor:pointer}
+.cd2strm-page .cd2strm-gdet{margin:4px 0 2px 12px;display:grid;gap:2px;min-width:0}
+.cd2strm-page .cd2strm-empty--act{text-align:left;padding:12px 14px}
+@media(max-width:980px){.cd2strm-page .cd2strm-kpis{grid-template-columns:repeat(4,1fr)}}
+@media(max-width:640px){.cd2strm-page .cd2strm-kpis{grid-template-columns:repeat(2,1fr)}}
 """
 
 
@@ -324,347 +250,103 @@ def _style_block() -> Dict[str, Any]:
     return {"component": "style", "html": PAGE_CSS}
 
 
-# 字段说明文案：键名同时是浮层类名（cd2strm-tip-<键>），见 _field_tip_css()。
-# 图标紧贴字段标题、悬停 0 延迟显示；文案只在配置页使用。
-FIELD_TIPS: Dict[str, str] = {
-    # 全局卡片
-    "g-onlyonce": "保存配置后立刻对所有目录组做一次扫描，执行完自动复位为关闭",
-    "g-global_schedule_enabled": "按间隔自动全量扫描所有开启「本组定时扫描」的目录组",
-    "g-global_schedule_hours": "自动扫描的间隔小时数（1～168）",
-    "g-notify": "是否推送通知到 MoviePilot 已配置的消息渠道",
-    "g-notify_only_matched": "开启后详情页隐藏「未匹配」通知卡片与相关计数",
-    "g-notify_merge": "详情页把「同一目录 + 同类型」且在时间窗内的连续通知折叠成一条可展开的聚合行，只影响显示，数据仍逐条保存",
-    "g-notify_merge_seconds": "相邻两条通知间隔超过这个秒数就不再合并；整组跨度最多 300 秒，含失败或待回填的组默认展开",
-    # STRM 同步：目录
-    "r-media_dir": "CD2 通知里落在这个目录（含子目录）的变更才会被本组处理；填容器内路径，例如 /mnt/cd2-mount/115/media/电视剧/国产剧",
-    "r-local_dir": "strm / 软链接生成到这里，目录结构按源目录的相对路径镜像；建议放在挂载之外的盘上",
-    "r-exclude_dirs": "每行一条绝对路径；命中的变更不生成链接、也不同步元数据",
-    # STRM 同步：扫描方式
-    "r-process_mode": "精确＝只处理通知里那一个文件（推荐）；目录扫描＝收到通知后整目录比对，慢但能补齐漏网文件",
-    "r-update_link": "目标已存在时是否按源文件重新生成 / 刷新（关闭后已存在的链接不再改动）",
-    "r-update_metadata": "是否把与视频同名的元数据（nfo / 字幕 / 图片）一起同步到目的目录",
-    "r-schedule_enabled": "勾选后本组参与全局定时扫描（由「启用定时扫描」与「扫描间隔」驱动）",
-    # STRM 同步：元数据
-    "r-metadata_mode": "本地＝从挂载盘复制（快）；云端＝经 CD2 API 下载（慢，但不受挂载可见性影响）",
-    "r-metadata_overwrite": "仅在未勾选「跳过已存在元数据」时生效：勾选后比较内容，有变化才重写",
-    "r-metadata_skip": "优先级最高：勾选后，目的目录里已存在的同名元数据永不重写",
-    "r-metadata_exts": "逗号分隔，例如 .nfo,.srt,.ass；决定哪些文件被当作元数据一起同步",
-    # STRM 同步：链接与后缀
-    "r-link_mode": "strm＝生成 .strm 文本文件（播放器按内容寻址）；symlink＝生成真实软链接",
-    "r-strm_mode": "云端直链＝strm 内容写成可直链播放的 URL；挂载路径＝写容器内挂载路径（仅本机播放器可用）",
-    "r-strm_template": "可用变量：{host} strm 播放主机、{path} URL 编码后的云盘路径、{raw} 未编码云盘路径、{local} 挂载路径；模板非法会自动回退默认",
-    "r-link_exts": "逗号分隔的视频后缀白名单，例如 .mkv,.mp4；只有这些后缀才会生成链接",
-    "r-link_min_size": "0＝不限制；小于该体积的视频只计入「跳过」，不生成链接",
-    # STRM 同步：挂载与高级
-    "r-mount_type": "通知路径换算成容器内路径时使用的根：cd2 用 CD2 根目录、alist 用 alist 根目录、local 表示源路径本身就是容器内路径",
-    "r-cloud_host": "仅「strm 内容＝云端直链」时使用；填 CD2 的播放主机，例如 192.168.3.111:19798",
-    "r-cd2_root": "把 CD2 通知里的内部路径换算成容器路径的挂载前缀，例如 /mnt/cd2-mount",
-    "r-alist_root": "挂载类型为 alist 时使用的挂载前缀",
-    # STRM 同步：清理与联动
-    "r-clean_invalid_dir": "全量扫描时，删除目的目录里已无对应源目录的空目录",
-    "r-clean_invalid_link": "全量扫描时，删除源文件已不存在的链接文件",
-    "r-clean_invalid_metadata": "全量扫描时，删除源文件已不存在的元数据文件",
-    "r-on_delete_remove_link": "源端删除事件发生时，是否联动删除目的端对应的链接",
-    "r-on_delete_remove_metadata": "源端删除事件发生时，是否联动删除目的端对应的元数据",
-    # 媒体整理
-    "o-src": "CD2 通知里落在这个目录（含子目录）的变更才会交给整理链",
-    "o-dst": "必须与 MoviePilot「目录配置」里的 library_path 完全一致，否则会走另一套行为（强制重命名、不发入库通知、同名不覆盖）",
-    "o-cd2_root": "把 CD2 通知里的内部路径换算成容器路径的挂载前缀，例如 /mnt/cd2-mount",
-    "o-exclude_dirs": "每行一条绝对路径；命中的变更不交给整理链",
-    "o-notify": "整理完成后推送结果通知（含媒体名、文件名与失败原因）",
-    # 镜像移动
-    "d-path1": "监听目录：它里面发生删除时，触发一次镜像移动",
-    "d-path2": "镜像目录：监听目录里删了什么，就把这里的对应对象移到回收站",
-    "d-path3": "回收站：从镜像目录移过来的文件 / 目录放这里，同名会加时间戳",
-    "d-cd2_root": "把 CD2 通知里的内部路径换算成容器路径的挂载前缀，例如 /mnt/cd2-mount",
-    "d-media_exts": "仅用于把监听目录里的 .strm 换算成镜像目录中的视频文件，不参与保护判定",
-    "d-protect": "四种写法，每行一条：文件夹名（如 花絮）、无后缀文件名（如 README）、.后缀（如 .nfo）、文件名+后缀（如 poster.jpg）；命中者留在镜像目录不移动",
-    "d-notify": "镜像移动完成后推送结果通知",
-}
-
-
-def _field_tip_css() -> str:
-    """按字段说明生成浮层内容规则：每个字段一条 ::after 的 content。"""
-    rules: List[str] = []
-    for key, text in FIELD_TIPS.items():
-        safe = str(text).replace('"', "'")
-        rules.append(f'.cd2strm-form .cd2strm-tip-{key}::after{{content:"{safe}"}}')
-    return "\n".join(rules)
-
-
-# 配置页专用样式（C 紧凑表格式）。注入的 CSS 在本次 SPA 会话中常驻，
-# 因此所有选择器都限定在 .cd2strm-form 内，避免影响宿主其它页面。
-_FORM_CSS_BASE = """
-/* 卡片与分区一律不做 overflow 裁剪：字段说明浮层挂在分区内部，裁剪会把靠底部的浮层切掉 */
-.cd2strm-form .cd2strm-card{border:1px solid rgba(var(--v-theme-on-surface,0,0,0),.14);border-radius:8px;
-margin-bottom:10px}
-.cd2strm-form .cd2strm-chead{display:flex;align-items:center;gap:8px;padding:7px 12px;font-size:13px;
-font-weight:600;border-bottom:1px solid rgba(var(--v-theme-on-surface,0,0,0),.10);
-border-radius:7px 7px 0 0;
-background:rgba(var(--v-theme-on-surface,0,0,0),.03)}
-.cd2strm-form .cd2strm-stripe{width:4px;height:14px;border-radius:2px;
-background:rgb(var(--v-theme-primary,103,80,164));opacity:1}
-.cd2strm-form .cd2strm-cbody{padding:6px 8px 8px}
-.cd2strm-form .cd2strm-sec{margin-top:6px;border:1px solid rgba(var(--v-theme-on-surface,0,0,0),.14);
-border-radius:8px}
-.cd2strm-form .cd2strm-sec:first-child{margin-top:0}
-.cd2strm-form .cd2strm-fsec{display:flex;align-items:center;gap:8px;padding:6px 10px;font-size:12.5px;
-font-weight:600;letter-spacing:0;text-transform:none;border-bottom:1px solid rgba(var(--v-theme-on-surface,0,0,0),.10);
-border-radius:7px 7px 0 0;
-background:rgba(var(--v-theme-on-surface,0,0,0),.03)}
-.cd2strm-form .cd2strm-fsec .v-switch{--v-input-control-height:auto;min-height:22px}
-.cd2strm-form .cd2strm-fsec .v-selection-control--density-compact{--v-selection-control-size:22px}
-/* 分区色条改用真实元素 span.cd2strm-stripe（见 _form_section），避免伪元素在无 CSS 环境下丢失 */
-/* 配置页视图切换标签（class 由表达式驱动高亮） */
-.cd2strm-form .cd2strm-view-tab{display:inline-block;font-size:12.5px;line-height:26px;padding:0 14px;
-border-radius:999px;cursor:pointer;border:1px solid rgba(var(--v-theme-on-surface,0,0,0),.14);
-color:rgba(var(--v-theme-on-surface,0,0,0),.75)}
-.cd2strm-form .cd2strm-view-tab-on{background:rgba(var(--v-theme-primary,103,80,164),.14);
-color:rgb(var(--v-theme-primary,103,80,164));border-color:transparent;font-weight:600}
-/* 分区可折叠：去掉原生三角，右侧自绘箭头；收起时去掉标题栏底边线 */
-.cd2strm-form details.cd2strm-sec>summary.cd2strm-fsec{list-style:none;cursor:pointer}
-.cd2strm-form details.cd2strm-sec>summary.cd2strm-fsec::-webkit-details-marker{display:none}
-.cd2strm-form details.cd2strm-sec>summary.cd2strm-fsec::after{content:"\\25BE";margin-left:auto;
-font-size:10px;opacity:.5}
-.cd2strm-form details.cd2strm-sec:not([open])>summary.cd2strm-fsec{border-bottom:none}
-.cd2strm-form details.cd2strm-sec:not([open])>summary.cd2strm-fsec::after{content:"\\25B8"}
-.cd2strm-form .cd2strm-sec-body{border:none;border-radius:0}
-/* 不裁剪之后由行自身补圆角，保证分区底角仍是圆角 */
-.cd2strm-form .cd2strm-sec-body>:last-child{border-radius:0 0 7px 7px}
-/* 字段说明：图标紧贴字段标题，鼠标悬停 0 延迟显示（纯 CSS，不用原生 title） */
-.cd2strm-form .cd2strm-flab{display:flex;align-items:center;gap:5px;min-width:0}
-.cd2strm-form .cd2strm-fi{display:inline-block;width:13px;height:13px;flex:0 0 auto;
-background-repeat:no-repeat;background-position:center;background-size:contain;opacity:.45}
-.cd2strm-form .cd2strm-tip:hover .cd2strm-fi{opacity:.9}
-.cd2strm-form .cd2strm-tip{position:relative}
-.cd2strm-form .cd2strm-tip::after{content:"";position:absolute;left:0;bottom:calc(100% + 7px);z-index:30;
-width:26rem;max-width:58vw;white-space:normal;padding:7px 10px;border-radius:6px;
-font-size:12px;font-weight:400;line-height:1.55;letter-spacing:0;
-background:rgba(32,36,42,.96);color:#fff;box-shadow:0 4px 14px rgba(0,0,0,.28);
-opacity:0;visibility:hidden;pointer-events:none;transition:none}
-.cd2strm-form .cd2strm-tip:hover::after{opacity:1;visibility:visible}
-.cd2strm-form .cd2strm-frow{display:grid;grid-template-columns:160px minmax(0,1fr);gap:10px;
-align-items:center;padding:2px 10px;border-bottom:1px solid rgba(var(--v-theme-on-surface,0,0,0),.07)}
-.cd2strm-form .cd2strm-frow:nth-child(even){background:rgba(var(--v-theme-on-surface,0,0,0),.02)}
-.cd2strm-form .cd2strm-frow:last-child{border-bottom:none}
-.cd2strm-form .cd2strm-flab{font-size:12.5px;line-height:1.45}
-.cd2strm-form .cd2strm-fctl{min-width:0}
-.cd2strm-form .cd2strm-fctl .v-input,.cd2strm-form .cd2strm-fctl .v-field{font-size:12.5px}
-/* 紧凑化：compact 密度下的文本控件高度由 Vuetify 默认的 40px 压到 32px（开关不受影响），
-   并把无标签字段的上下内距清零以保持文字垂直居中 */
-.cd2strm-form .v-input--density-compact:not(.v-switch){--v-input-control-height:32px;--v-input-padding-top:6px}
+# 配置页受控样式：限定在 .cd2strm-form 内。
+FORM_CSS = """
+.cd2strm-form{font:14px/1.45 -apple-system,"Segoe UI","Microsoft YaHei",sans-serif;color:#1f2328;
+background:#edf0f4;background-image:radial-gradient(48vw 30vw at 90% -8%,#e2e8f1,transparent 60%),radial-gradient(42vw 28vw at -8% 0%,#e6ebf3,transparent 55%);
+margin:-16px -16px 0;padding:16px 16px 20px;letter-spacing:normal;-webkit-font-smoothing:antialiased}
+.cd2strm-form *,.cd2strm-form *::before,.cd2strm-form *::after{box-sizing:border-box}
+.cd2strm-form .cd2strm-sr{position:absolute;width:1px;height:1px;margin:-1px;padding:0;overflow:hidden;clip-path:inset(50%);white-space:nowrap;border:0}
+.cd2strm-form .cd2strm-box{background:#fff;border:1px solid #e8ebf0;border-radius:12px;margin-bottom:16px;overflow:hidden;
+box-shadow:0 1px 2px rgba(31,35,40,.05),0 14px 34px -18px rgba(31,35,40,.35);
+transition:transform .22s cubic-bezier(.2,.8,.2,1),box-shadow .22s}
+.cd2strm-form .cd2strm-box:hover{transform:translateY(-2px);box-shadow:0 2px 5px rgba(31,35,40,.07),0 22px 46px -20px rgba(31,35,40,.45)}
+/* 组卡默认折叠：details + summary 头，原生三角去掉、自绘 ▶/▼ */
+.cd2strm-form details.cd2strm-ffold{padding:0}
+.cd2strm-form details.cd2strm-ffold>summary{cursor:pointer;list-style:none}
+.cd2strm-form details.cd2strm-ffold>summary::-webkit-details-marker{display:none}
+.cd2strm-form details.cd2strm-ffold>summary::before{content:"\\25B8";font-size:10px;color:#818b96;flex:none}
+.cd2strm-form details.cd2strm-ffold[open]>summary::before{content:"\\25BE"}
+.cd2strm-form details.cd2strm-ffold:not([open])>summary{border-bottom:0}
+.cd2strm-form .cd2strm-box-hd{display:flex;align-items:center;gap:10px;padding:11px 16px;background:#fafbfc;border-bottom:1px solid #e8ebf0;flex-wrap:wrap}
+.cd2strm-form .cd2strm-box-hd b{font-size:14.5px;font-weight:650}
+.cd2strm-form .cd2strm-box-hd .sp{flex:1}
+.cd2strm-form .cd2strm-box-hd .r{font-size:12px;color:#59636e}
+.cd2strm-form .cd2strm-box-bd{padding:6px 0}
+/* 表单行：150px 标签 + 控件 */
+.cd2strm-form .cd2strm-f{display:grid;grid-template-columns:150px 1fr;gap:0 12px;padding:6px 14px;border-bottom:1px solid #eef1f4;align-items:start}
+.cd2strm-form .cd2strm-f:last-child{border-bottom:0}
+.cd2strm-form .cd2strm-f>label{font-size:12.5px;font-weight:600;padding-top:5px}
+.cd2strm-form .cd2strm-f>label small{display:block;font-weight:400;color:#818b96;font-size:11px;margin-top:2px}
+.cd2strm-form .cd2strm-f .tip{font-size:11.5px;color:#818b96;margin-top:4px}
+.cd2strm-form .cd2strm-fctl{display:flex;gap:8px;align-items:center;flex-wrap:wrap;min-width:0}
+.cd2strm-form .cd2strm-frow{display:inline-flex;gap:6px;align-items:center;flex-wrap:wrap;min-height:28px}
+.cd2strm-form .cd2strm-frow .lbl{font-size:12px;color:#334155}
+.cd2strm-form .cd2strm-f>label{display:flex;align-items:center;gap:5px}
+.cd2strm-form .cd2strm-f>label small{color:#818b96;font-weight:400}
+/* 输入控件：GitHub 式描边，统一 28px 高 / 13px 字号 / 控件列上限 560px 宽 */
+.cd2strm-form .v-input{--v-input-control-height:28px}
+.cd2strm-form .v-field{--v-field-padding-top:0px;--v-field-padding-bottom:0px;--v-field-padding-start:8px;--v-field-padding-end:8px;border-radius:6px!important;background:#fff}
+.cd2strm-form .v-field__field{border:1px solid #d1d9e0!important;border-radius:6px;min-height:28px}
+.cd2strm-form .v-field--focused .v-field__field{border-color:#0969da!important;box-shadow:0 0 0 3px rgba(9,105,218,.2)}
+.cd2strm-form .v-field__outline{display:none}
+.cd2strm-form .v-field__prepend-inner,.cd2strm-form .v-field__append-inner{padding-top:4px}
+.cd2strm-form .v-field__input,.cd2strm-form input,.cd2strm-form textarea{font-size:13px;min-height:28px;padding:2px 0}
+.cd2strm-form .cd2strm-mono input,.cd2strm-form .cd2strm-mono .v-field__input,.cd2strm-form .cd2strm-mono textarea{font-family:ui-monospace,Consolas,monospace;font-size:12px}
+.cd2strm-form .v-input--density-compact:not(.v-switch){--v-input-control-height:28px;--v-input-padding-top:0}
 .cd2strm-form .v-field--no-label{--v-field-padding-top:0px;--v-field-padding-bottom:0px}
-.cd2strm-form .cd2strm-mono input,.cd2strm-form .cd2strm-mono textarea,
-.cd2strm-form .cd2strm-mono .v-field__input{font-family:ui-monospace,Menlo,Consolas,monospace;font-size:12px}
-.cd2strm-form details.cd2strm-rule-fold{border:1px solid rgba(var(--v-theme-on-surface,0,0,0),.14);
-border-radius:10px;margin-bottom:10px}
-.cd2strm-form details.cd2strm-rule-fold>summary{list-style:none;cursor:pointer;display:flex;
-align-items:center;gap:8px;padding:7px 12px;background:rgba(var(--v-theme-on-surface,0,0,0),.03);
-border-radius:9px}
-.cd2strm-form details.cd2strm-rule-fold[open]>summary{border-radius:9px 9px 0 0}
-.cd2strm-form details.cd2strm-rule-fold>summary::-webkit-details-marker{display:none}
-.cd2strm-form details.cd2strm-rule-fold>summary::before{content:"\\25B8";font-size:10px;opacity:.55}
-.cd2strm-form details.cd2strm-rule-fold[open]>summary::before{content:"\\25BE"}
-.cd2strm-form .cd2strm-rmeta{display:flex;flex-direction:column;gap:2px;min-width:0;flex:1}
-.cd2strm-form .cd2strm-rname{font-size:14px;font-weight:600;display:flex;align-items:center;gap:6px;
-flex-wrap:wrap}
-.cd2strm-form .cd2strm-rpath{font-family:ui-monospace,Menlo,Consolas,monospace;font-size:11.5px;
-white-space:nowrap;overflow:hidden;text-overflow:ellipsis;opacity:.65}
-.cd2strm-form .cd2strm-rbody{padding:6px 10px 8px}
-.cd2strm-form .cd2strm-chip{display:inline-block;border-radius:999px;padding:0 8px;font-size:11px;
-line-height:18px;vertical-align:middle;white-space:nowrap;font-weight:400;
-background:rgba(var(--v-theme-on-surface,0,0,0),.07);opacity:.8}
-.cd2strm-form .cd2strm-chip.primary{background:rgba(var(--v-theme-primary,103,80,164),.14);
-color:rgb(var(--v-theme-primary,103,80,164));opacity:1}
-@media (max-width:900px){
-.cd2strm-form .cd2strm-frow{grid-template-columns:108px minmax(0,1fr);gap:8px}
-}
-/* 目录组下方的「复制这一组」与新建槽位 */
-.cd2strm-form .cd2strm-copy-row{display:flex;align-items:center;gap:8px;padding:6px 10px 8px;
-border-top:1px dashed rgba(var(--v-theme-on-surface,0,0,0),.12)}
-.cd2strm-form .cd2strm-copy-hint{font-size:11.5px;opacity:.6;min-width:0}
-.cd2strm-form .cd2strm-copy-btn{display:inline-flex;align-items:center;flex:0 0 auto;font-size:12.5px;
-line-height:24px;padding:0 12px;border-radius:999px;cursor:pointer;
-border:1px solid rgba(var(--v-theme-primary,103,80,164),.35);
-color:rgb(var(--v-theme-primary,103,80,164));background:rgba(var(--v-theme-primary,103,80,164),.08)}
-.cd2strm-form .cd2strm-new-fold{border-style:dashed}
-.cd2strm-form .cd2strm-new-head{display:flex;align-items:center;gap:8px;flex-wrap:wrap;
-padding:7px 12px;background:rgba(var(--v-theme-on-surface,0,0,0),.03);border-radius:9px 9px 0 0}
-""" + _field_tip_css()
-
-# 配置页样式（基础规则 + 每个字段的说明浮层）
-FORM_CSS = _FORM_CSS_BASE
+.cd2strm-form .v-field-label{position:absolute;width:1px;height:1px;margin:-1px;padding:0;overflow:hidden;clip-path:inset(50%);white-space:nowrap;border:0}
+.cd2strm-form .v-messages{display:none}
+.cd2strm-form .cd2strm-fctl>.v-input{max-width:560px}
+.cd2strm-form .cd2strm-fctl>.v-input--select{max-width:260px}
+/* 开关：VSwitch 压小 + 灰/绿轨道（近似稿药丸） */
+.cd2strm-form .cd2strm-sw{display:inline-flex;align-items:center;flex:none;vertical-align:middle}
+.cd2strm-form .cd2strm-sw .v-input,.cd2strm-form .cd2strm-sw .v-selection-control{margin:0}
+.cd2strm-form .cd2strm-sw .v-selection-control{--v-selection-control-size:22px;min-height:22px}
+.cd2strm-form .cd2strm-sw .v-switch__track{background:#818b96;opacity:1;height:14px;width:34px;border-radius:999px}
+.cd2strm-form .cd2strm-sw .v-switch__thumb{background:#fff;height:16px;width:16px;box-shadow:0 1px 2px rgba(0,0,0,.25)}
+.cd2strm-form .cd2strm-sw .v-selection-control--dirty .v-switch__track{background:#1f883d;opacity:1}
+.cd2strm-form .cd2strm-sw .v-selection-control--dirty .v-switch__thumb{background:#fff}
+.cd2strm-form .cd2strm-enable-head{display:inline-flex;align-items:center;flex:0 0 auto}
+.cd2strm-form .cd2strm-enable-head .v-switch{margin:0}
+/* 按钮 */
+.cd2strm-form .cd2strm-btn{display:inline-flex;align-items:center;gap:6px;border:1px solid #d1d9e0;background:#f6f8fa;border-radius:6px;padding:3px 10px;font-size:12px;font-weight:600;color:#1f2328;cursor:pointer}
+.cd2strm-form .cd2strm-btn:hover{background:#eef1f4;border-color:#afb8c1}
+.cd2strm-form .cd2strm-btn.pri{background:#1f883d;border-color:#1f883d;color:#fff}
+.cd2strm-form .cd2strm-btn.dan{color:#cf222e}
+.cd2strm-form .cd2strm-btn.dan:hover{background:#ffebe9;border-color:#cf222e}
+/* 标签 */
+.cd2strm-form .cd2strm-lbl{display:inline-flex;align-items:center;gap:5px;border:1px solid #d1d9e0;background:#eff2f5;border-radius:999px;padding:0 8px;font-size:11.5px;font-weight:600;color:#59636e}
+/* 配置页顶部下划线页签 */
+.cd2strm-form .cd2strm-tabs{display:flex;gap:2px;margin-bottom:14px;border-bottom:1px solid #e8ebf0;flex-wrap:wrap}
+.cd2strm-form .cd2strm-tab{padding:8px 12px;font-size:13px;color:#59636e;border-bottom:2px solid transparent;cursor:pointer}
+.cd2strm-form .cd2strm-tab:hover{color:#1f2328}
+.cd2strm-form .cd2strm-tab.on{color:#1f2328;font-weight:600;border-bottom-color:#fd8c73}
+.cd2strm-form .cd2strm-idx{font:700 11px ui-monospace,Consolas;color:#0550ae;background:#ddf4ff;border:1px solid #a8d8f5;border-radius:5px;padding:1px 7px;flex:none}
+.cd2strm-form [tabindex]:focus-visible{outline:2px solid #0969da;outline-offset:2px;border-radius:4px}
+@media(max-width:760px){.cd2strm-form .cd2strm-f{grid-template-columns:110px 1fr}}
+"""
 
 
 def _form_style_block() -> Dict[str, Any]:
-    """把配置页样式注入配置表单。
-
-    用 text 而不是 html：FormRender 处理 html 时会在外层 style 里再套一个 style，
-    嵌套 style 在部分浏览器/WebView 下不生效；用 text 只生成单个 style 元素，全平台通用。
-    关键视觉另有内联样式兜底（见 _apply_inline_styles），这里的 CSS 只做增强。
-    """
+    """配置页样式注入（text 而非 html：避免嵌套 style 在部分 WebView 失效）。"""
     return {"component": "style", "text": FORM_CSS}
 
 
-# 字段说明图标（information-outline 的 SVG 内联 data URI：不依赖宿主的 mdi 图标集与字体）
-_TIP_ICON = (
-    "data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'>"
-    "<path d='M11 9h2V7h-2m1 13c-4.41 0-8-3.59-8-8s3.59-8 8-8s8 3.59 8 8s-3.59 8-8 8"
-    "m0-18A10 10 0 0 0 2 12a10 10 0 0 0 10 10a10 10 0 0 0 10-10A10 10 0 0 0 12 2"
-    "m-1 15h2v-6h-2z' fill='%233a3f45'/></svg>"
-)
+# 关键视觉的内联兜底（宿主不应用注入 CSS 时仍保有边框/底色/圆角）
+def _box_style() -> Dict[str, Any]:
+    return {"background": SURFACE, "border": f"1px solid {BOX_BORDER}", "border-radius": "12px",
+            "margin": "0 auto 16px", "max-width": "1220px", "overflow": "hidden",
+            "box-shadow": "0 1px 2px rgba(31,35,40,.05),0 14px 34px -18px rgba(31,35,40,.35)"}
 
-# 关键视觉的内联样式（不依赖注入的 CSS，任何环境都能看到边框 / 底色 / 色条）
-_BORDER = "1px solid rgba(var(--v-theme-on-surface,0,0,0),.14)"
-_LINE = "1px solid rgba(var(--v-theme-on-surface,0,0,0),.10)"
-_ROW_LINE = "1px solid rgba(var(--v-theme-on-surface,0,0,0),.07)"
-_TINT = "rgba(var(--v-theme-on-surface,0,0,0),.03)"
-_PRIMARY = "rgb(var(--v-theme-primary,103,80,164))"
 
-INLINE_STYLES: Dict[str, Dict[str, Any]] = {
-    "cd2strm-card": {
-        "border": _BORDER,
-        "border-radius": "8px",
-        "margin-bottom": "10px",
-    },
-    "cd2strm-chead": {
-        "display": "flex",
-        "align-items": "center",
-        "gap": "8px",
-        "padding": "7px 12px",
-        "font-size": "13px",
-        "font-weight": "600",
-        "border-bottom": _LINE,
-        "border-radius": "7px 7px 0 0",
-        "background": _TINT,
-    },
-    "cd2strm-stripe": {
-        "flex": "none",
-        "display": "inline-block",
-        "width": "4px",
-        "height": "14px",
-        "border-radius": "2px",
-        "background": _PRIMARY,
-    },
-    "cd2strm-cbody": {"padding": "6px 8px 8px"},
-    "cd2strm-sec": {
-        "margin-top": "6px",
-        "border": _BORDER,
-        "border-radius": "8px",
-    },
-    "cd2strm-fsec": {
-        "display": "flex",
-        "align-items": "center",
-        "gap": "8px",
-        "padding": "6px 10px",
-        "font-size": "12.5px",
-        "font-weight": "600",
-        "letter-spacing": "0",
-        "text-transform": "none",
-        "border-bottom": _LINE,
-        "border-radius": "7px 7px 0 0",
-        "background": _TINT,
-        "cursor": "pointer",
-        "list-style": "none",
-    },
-    "cd2strm-sec-body": {"border": "none", "border-radius": "0"},
-    "cd2strm-frow": {
-        "display": "grid",
-        "grid-template-columns": "160px minmax(0,1fr)",
-        "gap": "10px",
-        "align-items": "center",
-        "padding": "2px 10px",
-        "border-bottom": _ROW_LINE,
-    },
-    "cd2strm-flab": {
-        "display": "flex",
-        "align-items": "center",
-        "gap": "5px",
-        "min-width": "0",
-        "font-size": "12.5px",
-        "line-height": "1.45",
-    },
-    "cd2strm-tip": {"position": "relative"},
-    "cd2strm-fi": {
-        "flex": "0 0 auto",
-        "display": "inline-block",
-        "width": "13px",
-        "height": "13px",
-        "opacity": ".45",
-        "background-repeat": "no-repeat",
-        "background-position": "center",
-        "background-size": "contain",
-        "background-image": f'url("{_TIP_ICON}")',
-    },
-    "cd2strm-fctl": {"min-width": "0"},
-    "cd2strm-view-tab": {
-        "display": "inline-block",
-        "font-size": "12.5px",
-        "line-height": "26px",
-        "padding": "0 14px",
-        "border-radius": "999px",
-        "cursor": "pointer",
-        "border": _BORDER,
-        "color": "rgba(var(--v-theme-on-surface,0,0,0),.75)",
-    },
-    "cd2strm-view-tab-on": {
-        "background": "rgba(var(--v-theme-primary,103,80,164),.14)",
-        "color": _PRIMARY,
-        "border-color": "transparent",
-        "font-weight": "600",
-    },
-    "cd2strm-mono": {"font-family": "ui-monospace,Menlo,Consolas,monospace"},
-    "cd2strm-rbody": {"padding": "6px 10px 8px"},
-    "cd2strm-rmeta": {
-        "display": "flex",
-        "flex-direction": "column",
-        "gap": "2px",
-        "min-width": "0",
-        "flex": "1",
-    },
-    "cd2strm-rname": {
-        "font-size": "14px",
-        "font-weight": "600",
-        "display": "flex",
-        "align-items": "center",
-        "gap": "6px",
-        "flex-wrap": "wrap",
-    },
-    "cd2strm-rpath": {
-        "font-family": "ui-monospace,Menlo,Consolas,monospace",
-        "font-size": "11.5px",
-        "white-space": "nowrap",
-        "overflow": "hidden",
-        "text-overflow": "ellipsis",
-        "opacity": ".65",
-    },
-    "cd2strm-chip": {
-        "display": "inline-block",
-        "border-radius": "999px",
-        "padding": "0 8px",
-        "font-size": "11px",
-        "line-height": "18px",
-        "vertical-align": "middle",
-        "white-space": "nowrap",
-        "background": "rgba(var(--v-theme-on-surface,0,0,0),.07)",
-    },
-    "cd2strm-rule-fold": {
-        "border": _BORDER,
-        "border-radius": "8px",
-        "margin-bottom": "10px",
-    },
-}
-
-# 控件紧凑化：compact 密度下把 Vuetify 默认的 40px 控制高度压到 32px
-CONTROL_STYLE: Dict[str, Any] = {
-    "--v-input-control-height": "32px",
-    "--v-input-padding-top": "6px",
-    "font-size": "12.5px",
-}
+def _hd_style() -> Dict[str, Any]:
+    return {"display": "flex", "align-items": "center", "gap": "10px", "padding": "11px 16px",
+            "background": HEAD_BG, "border-bottom": f"1px solid {BOX_BORDER}", "flex-wrap": "wrap"}
 
 
 def _apply_inline_styles(node: Any) -> Any:
-    """递归给表单节点补内联样式，保证宿主不应用注入 CSS 时仍有边框 / 底色 / 紧凑高度。"""
+    """递归给表单关键容器补内联样式（面板头/面板体），保证降级也有边框底色。"""
     if isinstance(node, list):
         for item in node:
             _apply_inline_styles(item)
@@ -673,19 +355,20 @@ def _apply_inline_styles(node: Any) -> Any:
         return node
     props = node.get("props")
     if isinstance(props, dict):
-        class_names = str(props.get("class") or "").split()
+        classes = str(props.get("class") or "").split()
         merged: Dict[str, Any] = {}
-        for name in class_names:
-            merged.update(INLINE_STYLES.get(name, {}))
-        # 视图切换标签的 class 是 {{表达式}}（高亮态运行期才确定），基础样式按关键字兜底
-        if "cd2strm-view-tab" in str(props.get("class") or ""):
-            merged.update(INLINE_STYLES.get("cd2strm-view-tab", {}))
-        if "cd2strm-chip" in class_names and "primary" in class_names:
-            merged.update(
-                {"background": "rgba(var(--v-theme-primary,103,80,164),.14)", "color": _PRIMARY}
-            )
+        if "cd2strm-box" in classes:
+            merged.update(_box_style())
+        if "cd2strm-box-hd" in classes:
+            merged.update(_hd_style())
+        if "cd2strm-f" in classes:
+            merged.update({"display": "grid", "grid-template-columns": "150px 1fr",
+                           "gap": "0 12px", "padding": "6px 14px",
+                           "border-bottom": f"1px solid {LINE}", "align-items": "start"})
+        if "cd2strm-frow" in classes:
+            merged.update({"display": "flex", "gap": "8px", "align-items": "center", "flex-wrap": "wrap"})
         if node.get("component") in ("VTextField", "VSelect", "VTextarea"):
-            merged.update(CONTROL_STYLE)
+            merged.setdefault("font-size", "12.5px")
         existing = props.get("style")
         if isinstance(existing, dict):
             merged.update(existing)
@@ -694,405 +377,567 @@ def _apply_inline_styles(node: Any) -> Any:
     content = node.get("content")
     if isinstance(content, list):
         _apply_inline_styles(content)
-        if str((props or {}).get("class") or "") == "cd2strm-sec-body" and content:
-            last = content[-1]
-            last_style = (last.get("props") or {}).get("style") if isinstance(last, dict) else None
-            if isinstance(last_style, dict):
-                last_style.pop("border-bottom", None)
     return node
 
 
-def _chip(text: str, color: str = "primary") -> Dict[str, Any]:
-    """构造小徽章（自绘样式，行高可控）。"""
+# 类型徽标配色（CD2 变更类型 / 触发方式）
+CHANGE_LABELS = {"create": "新增", "delete": "删除", "rename": "改名"}
+CHANGE_TONES = {"create": "new", "delete": "del", "rename": "mod"}
+
+
+def _k(text: str, tone: str = "grey") -> Dict[str, Any]:
+    """构造类型小徽标（GitHub 式：浅底细边，无彩色描边堆叠）。"""
+    return {"component": "span", "props": {"class": f"k {tone}"}, "text": text}
+
+
+def _change_k(change_type: str) -> Dict[str, Any]:
+    key = str(change_type or "")
+    return _k(CHANGE_LABELS.get(key, key or "变更"), CHANGE_TONES.get(key, "grey"))
+
+
+def _lbl(text: str, dot: str = "") -> Dict[str, Any]:
+    """灰底标签，可选状态圆点（ok/bad/warn/off）。"""
+    content: List[Dict[str, Any]] = []
+    if dot:
+        content.append({"component": "span", "props": {"class": f"dt {dot}".strip()}})
+    content.append({"component": "span", "text": text})
+    return {"component": "span", "props": {"class": "cd2strm-lbl"}, "content": content}
+
+
+def _sp() -> Dict[str, Any]:
+    return {"component": "span", "props": {"class": "sp", "style": {"flex": "1"}}}
+
+
+# 字段说明文案（配置页 tip 行 / 叹号浮层复用）
+FIELD_TIPS: Dict[str, str] = {
+    "g-onlyonce": "保存配置后立刻对所有目录组做一次扫描，执行完自动复位为关闭",
+    "g-global_schedule_enabled": "按间隔自动全量扫描所有开启「本组定时扫描」的目录组",
+    "g-global_schedule_hours": "自动扫描的间隔小时数（1～168）",
+    "g-notify": "是否推送通知到 MoviePilot 已配置的消息渠道",
+    "g-notify_only_matched": "开启后详情页隐藏「未匹配」通知卡片与相关计数",
+    "g-notify_merge": "详情页把「同一目录 + 同类型」且在时间窗内的连续通知折叠成一条可展开的聚合行",
+    "g-notify_merge_seconds": "相邻两条通知间隔超过这个秒数就不再合并；整组跨度最多 300 秒",
+    "r-media_dir": "CD2 通知里落在这个目录（含子目录）的变更才会被本组处理；填容器内路径",
+    "r-local_dir": "strm / 软链接生成到这里，目录结构按源目录的相对路径镜像",
+    "r-exclude_dirs": "每行一条绝对路径；命中的变更不生成链接、也不同步元数据",
+    "r-strm_template": "变量 {host} 播放主机 · {path} URL 编码后的云盘路径 · {raw} 未编码 · {local} 挂载路径；模板非法自动回退默认",
+    "r-cloud_host": "仅「strm 内容＝云端直链」时使用；填 CD2 的播放主机",
+    "r-link_exts": "分号分隔的视频后缀白名单，只有这些后缀才会生成链接",
+    "r-metadata_exts": "分号分隔，决定哪些文件被当作元数据一起同步",
+    "r-link_min_size": "0＝不限制；小于该体积的视频只计入「跳过」",
+    "o-src": "CD2 通知里落在这个目录（含子目录）的变更才会交给整理链",
+    "o-dst": "必须与 MoviePilot「目录配置」里的 library_path 完全一致",
+    "o-exclude_dirs": "每行一条绝对路径；命中的变更不交给整理链",
+    "o-notify": "整理完成后推送结果通知",
+    "d-path1": "监听目录：它里面发生删除时，触发一次镜像移动",
+    "d-path2": "镜像目录：监听目录里删了什么，就把这里的对应对象移到回收站",
+    "d-path3": "回收站：从镜像目录移过来的对象放这里，同名会加时间戳",
+    "d-media_exts": "仅用于把监听目录里的 .strm 换算成镜像目录中的视频文件",
+    "d-protect": "四种写法，每行一条：文件夹名 / 无后缀文件名 / .后缀 / 文件名+后缀；命中者不移动",
+    "d-notify": "镜像移动完成后推送结果通知",
+}
+
+
+# ---------------------------------------------------------------- 配置页控件
+
+def _tip(key: str) -> Dict[str, Any]:
+    """字段说明浮层（叹号图标 + 悬停文本）。"""
+    text = FIELD_TIPS.get(key, "")
     return {
         "component": "span",
-        "props": {"class": f"cd2strm-chip {color}"},
+        "props": {"tabindex": "0", "title": text, "style": {"display": "inline-flex", "align-items": "center"}},
+        "content": [
+            {"component": "span", "props": {"style": _tip_icon()}},
+            {"component": "span", "props": {"class": "cd2strm-sr"}, "text": text},
+        ],
+    }
+
+
+def _tip_icon() -> Dict[str, Any]:
+    return {
+        "flex": "0 0 auto", "display": "inline-block", "width": "13px", "height": "13px",
+        "opacity": ".5", "background-repeat": "no-repeat", "background-position": "center",
+        "background-size": "contain", "cursor": "help",
+        "background-image": (
+            "url(\"data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'>"
+            "<path d='M11 9h2V7h-2m1 13c-4.41 0-8-3.59-8-8s3.59-8 8-8 8 3.59 8 8-3.59 8-8 8"
+            "m-1 15h2v-6h-2z' fill='%2359636e'/></svg>\")"
+        ),
+    }
+
+
+def _field_label(label: str, tip_key: str = "", sub: str = "") -> Dict[str, Any]:
+    # 提示图标按用户要求全部移除（tip_key 仍接受但不再渲染 ⓘ）
+    content: List[Dict[str, Any]] = [{"component": "span", "text": label}]
+    if sub:
+        content.append({"component": "small", "text": sub})
+    return {"component": "label", "content": content}
+
+
+def _f_row(label: str, control: Any, tip_key: str = "", sub: str = "") -> Dict[str, Any]:
+    """一行配置：150px 标签 + 控件。control 可为节点或节点列表。"""
+    ctl = control if isinstance(control, list) else [control]
+    return {
+        "component": "div",
+        "props": {"class": "cd2strm-f"},
+        "content": [
+            _field_label(label, tip_key, sub),
+            {"component": "div", "props": {"class": "cd2strm-fctl"}, "content": ctl},
+        ],
+    }
+
+
+def _field(model: str, hint: str = "", password: bool = False, mono: bool = False,
+           width: str = "100%", maxw: str = "", label: str = "") -> Dict[str, Any]:
+    """Vuetify 文本框：显式宽度（避免在 flex 行里塌陷），model 双向绑定。"""
+    props: Dict[str, Any] = {
+        "model": model, "density": "compact", "variant": "outlined", "hide-details": True,
+        "placeholder": hint, "maxlength": 512,
+        "style": {"width": width, "max-width": maxw or width},
+    }
+    if label:
+        # 可访问名走 Vuetify 原生 label（FORM_CSS 已把它裁成读屏可见的 1px）
+        props["label"] = label
+    if password:
+        props["type"] = "password"
+    control = {"component": "VTextField", "props": props}
+    if mono:
+        control["props"]["class"] = "cd2strm-mono"
+    return control
+
+
+def _text(model: str, label: str, hint: str = "", password: bool = False,
+          mono: bool = False, tip: str = "", width: str = "min(100%,560px)",
+          maxw: str = "") -> Dict[str, Any]:
+    return _f_row(label, _field(model, hint, password, mono, width, maxw, label), tip)
+
+
+def _number(model: str, label: str, min_value: int = 0, max_value: int = 9999,
+            tip: str = "") -> Dict[str, Any]:
+    control = {
+        "component": "VTextField",
+        "props": {
+            "model": model, "label": label, "type": "number", "min": min_value, "max": max_value,
+            "density": "compact", "variant": "outlined", "hide-details": True,
+            "style": {"width": "96px", "max-width": "96px"},
+        },
+    }
+    return _f_row(label, control, tip)
+
+
+def _select(model: str, label: str, items: List[Dict[str, str]], tip: str = "",
+            width: str = "150px") -> Dict[str, Any]:
+    control = {
+        "component": "VSelect",
+        "props": {
+            "model": model, "label": label, "items": items, "density": "compact", "variant": "outlined",
+            "hide-details": True, "style": {"width": width, "max-width": width},
+        },
+    }
+    return _f_row(label, control, tip)
+
+
+def _textarea(model: str, label: str, hint: str = "", tip: str = "") -> Dict[str, Any]:
+    control = {
+        "component": "VTextarea",
+        "props": {
+            "model": model, "label": label, "rows": 2, "density": "compact", "variant": "outlined",
+            "hide-details": True, "placeholder": hint, "maxlength": 4096,
+            "style": {"width": "min(100%,560px)", "max-width": "560px"},
+        },
+    }
+    return _f_row(label, control, tip)
+
+
+def _switch_ctl(model: str, aria: str = "") -> List[Dict[str, Any]]:
+    """GitHub 式开关。
+
+    用 VSwitch（宿主已证实能渲染，双向绑模型），外层 span.cd2strm-sw 供 CSS 压小并改轨道色。
+    （原生 span+表达式会让配置弹窗渲染期崩溃、整页打不开，故不用。）"""
+    return [{
+        "component": "span",
+        "props": {"class": "cd2strm-sw"},
+        "content": [{
+            "component": "VSwitch",
+            "props": {"model": model, "density": "compact", "hide-details": True,
+                      "color": "#1f883d", "aria-label": aria or model},
+        }],
+    }]
+
+
+def _switch_pair(model: str, text: str, tip_key: str = "") -> Dict[str, Any]:
+    """行内「开关 + 文字」组合（用于一行放多个开关）。提示图标已移除。"""
+    node: List[Dict[str, Any]] = list(_switch_ctl(model, text))
+    node.append({"component": "span", "props": {"class": "lbl"}, "text": text})
+    return {"component": "span", "props": {"class": "cd2strm-frow"}, "content": node}
+
+
+def _switch_row(model: str, label: str, tip_key: str = "", sub: str = "") -> Dict[str, Any]:
+    """整行一个开关：标签列 + 开关。"""
+    return _f_row(label, _switch_ctl(model, label), tip_key, sub)
+
+
+def _f_tip_line(key: str) -> Dict[str, Any]:
+    """控件下方的说明行（tip 文本）。"""
+    return {"component": "div", "props": {"class": "tip"},
+            "content": [{"component": "span", "text": FIELD_TIPS.get(key, "")}]}
+
+
+def _form_box(title: str, body: List[Dict[str, Any]], right: Any = None,
+              idx: Optional[int] = None, head_switch: Optional[str] = None) -> Dict[str, Any]:
+    """一张配置面板：面板头（可选序号 + 标题 + 右侧说明/开关）+ 面板体。"""
+    head: List[Dict[str, Any]] = []
+    if idx is not None:
+        head.append({"component": "span", "props": {"class": "idx"}, "text": str(idx)})
+    head.append({"component": "b", "text": title})
+    head.append(_sp())
+    if right is not None:
+        head.append(right if isinstance(right, dict) else {"component": "span", "content": right})
+    if head_switch:
+        head.extend(_switch_ctl(head_switch, "启用本组"))
+    return {
+        "component": "div",
+        "props": {"class": "cd2strm-box"},
+        "content": [
+            {"component": "div", "props": {"class": "cd2strm-box-hd"}, "content": head},
+            {"component": "div", "props": {"class": "cd2strm-box-bd"}, "content": body},
+        ],
+    }
+
+
+def _form_fold(title: str, body: List[Dict[str, Any]], right: Any = None,
+               idx: Optional[int] = None, head_switch: Optional[str] = None) -> Dict[str, Any]:
+    """一张默认折叠的配置面板（原生 details）：点面板头展开。开关在 summary 内，
+    外层 span 拦截 click 冒泡，避免点开关连带展开/收起。序号并入标题文字，不再单列徽标。"""
+    head: List[Dict[str, Any]] = []
+    head.append({"component": "b", "text": f"{idx} {title}" if idx is not None else title})
+    head.append(_sp())
+    if right is not None:
+        head.append(right if isinstance(right, dict) else {"component": "span", "content": right})
+    if head_switch:
+        head.append({"component": "span", "props": {"class": "cd2strm-enable-head",
+                                                    "onClick": "(event) => { event.stopPropagation(); }"},
+                     "content": _switch_ctl(head_switch, "启用本组")})
+    return {
+        "component": "details",
+        "props": {"class": "cd2strm-box cd2strm-ffold"},
+        "content": [
+            {"component": "summary", "props": {"class": "cd2strm-box-hd"}, "content": head},
+            {"component": "div", "props": {"class": "cd2strm-box-bd"}, "content": body},
+        ],
+    }
+
+
+def _fold_box(title: str, summary_extra: List[Dict[str, Any]], body: List[Dict[str, Any]],
+              opened: bool = False, idx: Optional[int] = None,
+              head_switch: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    """详情页可折叠面板：summary 头 + body。序号并入标题文字，不再单列徽标。"""
+    head: List[Dict[str, Any]] = [{"component": "span", "props": {"class": "ar"}, "text": "▶"}]
+    head.append({"component": "b", "text": f"{idx} {title}" if idx is not None else title})
+    head.extend(summary_extra)
+    head.append(_sp())
+    if head_switch:
+        head.append(head_switch)
+    props: Dict[str, Any] = {"class": "cd2strm-fold"}
+    if opened:
+        props["open"] = True
+    return {
+        "component": "details",
+        "props": props,
+        "content": [
+            {"component": "summary", "content": head},
+            {"component": "div", "props": {"class": "cd2strm-fold-bd"}, "content": body},
+        ],
+    }
+
+
+# ---------------------------------------------------------------- 配置页：按钮 / 复制 / 新建槽位
+
+KEY_NAV = ("(event) => { if (event.key === 'Enter' || event.key === ' ') "
+           "{ event.preventDefault(); event.currentTarget.click(); } }")
+
+
+def _btn_span(text: str, script: str, cls: str = "cd2strm-btn") -> Dict[str, Any]:
+    """配置页里的原生按钮（onClick 字符串改表单模型，不调接口）。"""
+    return {
+        "component": "span",
+        "props": {
+            "class": cls, "role": "button", "tabindex": "0", "onClick": script, "onKeydown": KEY_NAV,
+        },
         "text": text,
     }
 
 
-# CD2 变更类型的中文名与配色（页面展示用）
-CHANGE_LABELS = {"create": "新增", "delete": "删除", "rename": "改名"}
-CHANGE_TONES = {"create": "primary", "delete": "error", "rename": "info"}
-
-
-def _change_chip(change_type: str) -> Dict[str, Any]:
-    """把 CD2 变更类型渲染成中文徽章。"""
-    key = str(change_type or "")
-    return _chip(CHANGE_LABELS.get(key, key or "变更"), CHANGE_TONES.get(key, "grey"))
-
-
-def _kpi(value: str, label: str, tone: str = "", icon: str = "") -> Dict[str, Any]:
-    """构造一个 KPI 小格（数字大、标签小）。"""
-    cell_class = "cd2strm-kpi"
-    if tone:
-        cell_class = f"{cell_class} {tone}"
-    if icon:
-        head: Dict[str, Any] = {
-            "component": "span",
-            "props": {"class": "n"},
-            "text": icon,
-        }
-    else:
-        head = {"component": "div", "props": {"class": "n"}, "text": value}
-    return {
-        "component": "div",
-        "props": {"class": cell_class},
-        "content": [
-            head,
-            {"component": "div", "props": {"class": "l"}, "text": label},
-        ],
-    }
-
-
-def _path_cell(label: str, value: str) -> Dict[str, Any]:
-    """构造路径显示单元（等宽、单行省略、悬停显示完整路径）。"""
-    return {
-        "component": "div",
-        "props": {"class": "cd2strm-path"},
-        "content": [
-            {"component": "div", "props": {"class": "l"}, "text": label},
-            {
-                "component": "div",
-                "props": {"class": "v", "title": value},
-                "text": value,
-            },
-        ],
-    }
-
-
-def _field_label(label: str, tip: str = "") -> Dict[str, Any]:
-    """字段标签：有说明时在文字后紧跟一个说明图标（鼠标悬停 0 延迟显示说明文本）。"""
-    if not tip:
-        return {"component": "div", "props": {"class": "cd2strm-flab"}, "text": label}
-    return {
-        "component": "div",
-        "props": {"class": f"cd2strm-flab cd2strm-tip cd2strm-tip-{tip}"},
-        "content": [
-            {"component": "span", "text": label},
-            {"component": "span", "props": {"class": "cd2strm-fi"}},
-        ],
-    }
-
-
-def _form_row(
-    label: str, control: Dict[str, Any], mono: bool = False, tip: str = ""
-) -> Dict[str, Any]:
-    """配置页的一行：左侧字段标签 + 右侧控件（tip 非空时标签后带说明图标）。"""
-    control_class = "cd2strm-fctl cd2strm-mono" if mono else "cd2strm-fctl"
-    return {
-        "component": "div",
-        "props": {"class": "cd2strm-frow"},
-        "content": [
-            _field_label(label, tip),
-            {"component": "div", "props": {"class": control_class}, "content": [control]},
-        ],
-    }
-
-
-def _form_row_actions(
-    label: str, control: Dict[str, Any], actions: List[Dict[str, Any]], tip: str = ""
-) -> Dict[str, Any]:
-    """配置页的一行：左侧标签 + 右侧控件 + 控件右侧的动作按钮（例如「＋」「－」）。"""
-    return {
-        "component": "div",
-        "props": {"class": "cd2strm-frow"},
-        "content": [
-            _field_label(label, tip),
-            {
-                "component": "div",
-                "props": {
-                    "class": "cd2strm-fctl",
-                    "style": {"display": "flex", "align-items": "center"},
-                },
-                "content": [control, *actions],
-            },
-        ],
-    }
+def _copy_button(prefix: str, fields: List[str], source_index: int, target_index: int,
+                 slot_flag: str) -> Dict[str, Any]:
+    """「复制这一组」：把本组全部字段写进下方新建槽位（纯前端赋值）。"""
+    assignments = "; ".join(
+        f"{prefix}{target_index}_{name} = {prefix}{source_index}_{name}" for name in fields
+    )
+    show_slot = (f"{slot_flag} = Math.max("
+                 f"(typeof {slot_flag} === 'undefined' ? 0 : {slot_flag}), 1)")
+    script = f"(event) => {{ {assignments}; {show_slot}; }}"
+    return _btn_span("复制这一组", script, "cd2strm-btn")
 
 
 def _exclude_button(text: str, title: str, script: str) -> Dict[str, Any]:
-    """排除目录行右侧的小按钮：原生 span + onClick 字符串改表单模型。"""
     return {
         "component": "span",
         "props": {
-            "class": "cd2strm-ex-btn",
-            "title": title,
-            "onClick": script,
-            "style": {
-                "display": "inline-flex",
-                "align-items": "center",
-                "justify-content": "center",
-                "width": "24px",
-                "height": "24px",
-                "margin-left": "6px",
-                "border-radius": "6px",
-                "border": "1px solid rgba(var(--v-theme-on-surface,0,0,0),.16)",
-                "cursor": "pointer",
-                "font-size": "14px",
-                "line-height": "1",
-                "flex": "0 0 auto",
-            },
+            "class": "cd2strm-btn", "title": title, "role": "button", "tabindex": "0",
+            "onClick": script, "onKeydown": KEY_NAV,
+            "style": {"padding": "1px 8px", "line-height": "20px"},
         },
         "text": text,
     }
 
 
 def _exclude_row(index: int) -> Dict[str, Any]:
-    """全局排除目录的一行：输入框 + 「＋」（第 2 行起另有「－」）。
-
-    行显隐 = 「计数器 >= 行号」**或**「上一行已填内容」：前者由「＋」驱动，
-    后者只依赖文本框的模型绑定（与整张表单同一条响应式路径，必然生效），
-    因此即使「＋」被拦住/失效，往下填一行也会自动带出下一行。
-    表达式带 typeof 守护，避免字段缺失时 FormRender 整页渲染失败。
-    """
+    """全局排除目录的一行：输入框 + 「＋」（第 2 行起另有「－」）。"""
     count_expr = "(typeof exclude_row_count === 'undefined' ? 1 : exclude_row_count)"
     control = {
         "component": "VTextField",
         "props": {
-            "model": f"gx_{index}",
-            "density": "compact",
-            "variant": "outlined",
-            "hide-details": True,
-            "placeholder": "/mnt/cd2-mount/115/media/不想生成 strm 的目录",
-            # flex-basis 用 0% 并把宽度交回 flex，避免 Vuetify 的 100% 宽度盖住右侧按钮
-            "style": {"flex": "1 1 0%", "min-width": "0", "width": "auto"},
+            "model": f"gx_{index}", "label": f"排除目录 {index}", "density": "compact", "variant": "outlined", "hide-details": True,
+            "placeholder": "/mnt/CloudNAS/115/media/不想生成 strm 的目录",
+            "class": "cd2strm-mono",
+            "style": {"flex": "1 1 0%", "min-width": "0", "width": "auto", "max-width": "560px"},
         },
     }
-    actions = [
-        _exclude_button(
-            "＋",
-            "再加一行排除目录",
-            "(event) => { var c = %s; exclude_row_count = (c >= %d ? %d : c + 1); }"
-            % (count_expr, MAX_GLOBAL_EXCLUDES, MAX_GLOBAL_EXCLUDES),
-        )
-    ]
+    actions = [_exclude_button(
+        "＋ 添加一行", "再加一行排除目录",
+        "(event) => { var c = %s; exclude_row_count = (c >= %d ? %d : c + 1); }"
+        % (count_expr, MAX_GLOBAL_EXCLUDES, MAX_GLOBAL_EXCLUDES))]
     if index >= 2:
-        actions.append(
-            _exclude_button(
-                "－",
-                "收起本行（清空该行内容）",
-                "(event) => { gx_%d = ''; var c = %s; if (c <= %d) { exclude_row_count = (c <= 1 ? 1 : c - 1); } }"
-                % (index, count_expr, index),
-            )
-        )
-    row = _form_row_actions(f"排除目录 {index}", control, actions)
+        actions.append(_exclude_button(
+            "－", "收起本行（清空该行内容）",
+            "(event) => { gx_%d = ''; var c = %s; if (c <= %d) { exclude_row_count = (c <= 1 ? 1 : c - 1); } }"
+            % (index, count_expr, index)))
+    row = _f_row(f"排除目录 {index}", [control, *actions])
     if index >= 2:
-        # 关键：style 必须排在 show 之前。宿主的 props 编译是按插入顺序遍历的，
-        # show 分支写的是 n.style.display；若 style 排在 show 之后，会把 display 覆盖掉，
-        # 于是所有行都会显示出来（2026-09-14 实机踩坑）。
+        # style 必须排在 show 之前：宿主 show 分支写 display，被 style 覆盖会全显示（实机踩坑）
         row["props"]["style"] = {"display": "grid"}
         prev_expr = f"(typeof gx_{index - 1} !== 'undefined' && gx_{index - 1} !== '')"
         row["props"]["show"] = "{{ %s >= %d || %s }}" % (count_expr, index, prev_expr)
     return row
 
 
-def _global_exclude_card() -> Dict[str, Any]:
-    """配置页最上方的「全局排除目录」卡片：命中的路径不生成 strm（对所有目录组生效）。"""
-    return _form_card(
-        "全局排除目录",
-        [
-            _form_section(
-                "对所有目录组生效（命中的路径不生成 strm）",
-                [_exclude_row(index) for index in range(1, MAX_GLOBAL_EXCLUDES + 1)],
-            )
-        ],
-    )
-
-
-def _form_section(
-    title: str,
-    rows: List[Dict[str, Any]],
-    header_extra: Optional[List[Dict[str, Any]]] = None,
-) -> Dict[str, Any]:
-    """配置页的一个分区：可折叠的原生 details（标题栏 + 分区内的字段行）。
-
-    header_extra 用于在标题右侧紧跟放置控件（例如 CloudDrive 地址的启用开关）。
-    默认展开（open=True）；折叠状态不持久化，重新打开配置页即回到默认展开。
-    色条用真实元素而不用伪元素，这样在没有 CSS 的环境下也能显示。
-    """
-    stripe = {"component": "span", "props": {"class": "cd2strm-stripe"}}
-    if header_extra:
-        head: Dict[str, Any] = {
-            "component": "summary",
-            "props": {"class": "cd2strm-fsec"},
-            "content": [stripe, {"component": "span", "text": title}, *header_extra],
-        }
-    else:
-        head = {
-            "component": "summary",
-            "props": {"class": "cd2strm-fsec"},
-            "content": [stripe, {"component": "span", "text": title}],
-        }
-    return {
-        "component": "details",
-        "props": {"class": "cd2strm-sec", "open": True},
-        "content": [
-            head,
-            {"component": "div", "props": {"class": "cd2strm-sec-body"}, "content": rows},
-        ],
-    }
-
-
-def _header_switch(model: str) -> Dict[str, Any]:
-    """构造分区标题右侧的小开关（用于 CloudDrive 地址的启用开关）。"""
-    return {
-        "component": "VSwitch",
-        "props": {
-            "model": model,
-            "density": "compact",
-            "hide-details": True,
-            "style": {"flex": "none", "margin-left": "2px"},
-        },
-    }
-
-
-def _form_card(title: str, content: List[Dict[str, Any]]) -> Dict[str, Any]:
-    """配置页的一张卡片：标题栏（色条 + 标题）与卡片内容；外框与色条按卡片主题取色。"""
-    accent = FORM_CARD_COLORS.get(title, "#3b82f6")
-    return {
+def _new_group_fold(*, title: str, index: int, prefix: str, fields: List[str], slot_flag: str,
+                    body: Dict[str, Any]) -> Dict[str, Any]:
+    """通用「新建槽位」：默认隐藏，点「＋」或某组「复制这一组」后出现。"""
+    guard = f"(typeof {slot_flag} === 'undefined' ? 0 : {slot_flag})"
+    clear = "; ".join(f"{prefix}{index}_{name} = ''" for name in fields) + f"; {slot_flag} = 0"
+    add = f"(event) => {{ {slot_flag} = Math.max({guard}, 1); }}"
+    # 关键：show 必须排在 style 之后（宿主 show 分支写 style.display，
+    # 若 style 在 show 之后会被它覆盖、导致隐藏失效——见备份踩坑记录）。
+    # 触发器：裸按钮（不再是卡片）
+    trigger = {
         "component": "div",
-        "props": {"class": "cd2strm-card", "style": _accent_border(accent, "1.5px", 0.6)},
+        "props": {"class": "cd2strm-newbtn",
+                  "style": {"padding": "4px 2px 14px", "textAlign": "center"},
+                  "show": "{{ %s < 1 }}" % guard},
+        "content": [_btn_span(f"＋ {title}", add)],
+    }
+    # 表单槽：仅在点「＋ / 复制这一组」后出现。先给 style 占位再放 show，
+    # 让 _apply_inline_styles 原地更新 style 而不把它挪到 show 之后。
+    slot_box = {
+        "component": "div",
+        "props": {"class": "cd2strm-box", "style": _box_style(), "show": "{{ %s >= 1 }}" % guard},
         "content": [
-            {
-                "component": "div",
-                "props": {"class": "cd2strm-chead"},
-                "content": [
-                    {"component": "span", "props": {"class": "cd2strm-stripe", "style": {"background": accent}}},
-                    {"component": "span", "text": title},
-                ],
+            {"component": "div", "props": {"class": "cd2strm-box-hd"},
+             "content": [
+                 {"component": "b", "text": title},
+                 _k("保存后生效", "new"),
+                 _sp(),
+                 _btn_span("清空槽位", f"(event) => {{ {clear}; }}", "cd2strm-btn dan"),
+             ]},
+            {"component": "div", "props": {"class": "cd2strm-box-bd"}, "content": [body]},
+        ],
+    }
+    return {"component": "div", "content": [trigger, slot_box]}
+
+
+def _config_view_toggle() -> Dict[str, Any]:
+    """配置页顶部下划线页签（sync/organize/mirror）：原生 span + onClick 改 config_view 模型。"""
+
+    def tab(title: str, value: str) -> Dict[str, Any]:
+        return {
+            "component": "span",
+            "props": {
+                "class": "{{config_view == '%s' ? 'cd2strm-tab on' : 'cd2strm-tab'}}" % value,
+                "role": "button", "tabindex": "0",
+                "onClick": "(event) => { config_view = '%s'; }" % value,
+                "onKeydown": ("(event) => { if (event.key === 'Enter' || event.key === ' ') "
+                              "{ event.preventDefault(); config_view = '%s'; } }" % value),
             },
-            {"component": "div", "props": {"class": "cd2strm-cbody"}, "content": content},
-        ],
-    }
+            "text": title,
+        }
+
+    return {"component": "div", "props": {"class": "cd2strm-tabs"},
+            "content": [tab("配置 · 同步", "sync"), tab("配置 · 整理", "organize"),
+                        tab("配置 · 镜像", "mirror")]}
 
 
-# 折叠头徽章用的简称
-CHIP_LABELS: Dict[str, Dict[str, str]] = {
-    "process_mode": {"precise": "精确", "scan": "目录扫描"},
-    "link_mode": {"strm": "strm 文件", "symlink": "软链接"},
-    "strm_mode": {"cloud": "云端", "local": "本地"},
-}
+def _view_wrap(view: str, content: List[Dict[str, Any]]) -> Dict[str, Any]:
+    return {"component": "div", "props": {"show": "{{config_view == '%s'}}" % view}, "content": content}
 
 
-def _chip_label(field: str, value: Any) -> str:
-    """取折叠头徽章用的简要名称（找不到时回退为原值）。"""
-    return CHIP_LABELS.get(field, {}).get(str(value or ""), str(value or "未设置"))
+# ---------------------------------------------------------------- 配置页：全局卡片
+
+def _global_config_box(config: Dict[str, Any]) -> Dict[str, Any]:
+    """全局配置面板：启用与扫描 / 通知与合并 / 两个 CloudDrive 地址 / 全局排除目录。"""
+    del config
+    body: List[Dict[str, Any]] = [
+        _f_row("启用与扫描", [
+            _switch_pair("enabled", "启用插件"),
+            _switch_pair("onlyonce", "保存后立即扫描一次", "g-onlyonce"),
+            _switch_pair("global_schedule_enabled", "全局定时扫描", "g-global_schedule_enabled"),
+            {"component": "span", "props": {"class": "lbl"}, "text": "间隔"},
+            {"component": "VTextField", "props": {"model": "global_schedule_hours", "type": "number",
+             "min": 1, "max": 168, "density": "compact", "variant": "outlined", "hide-details": True,
+             "style": {"width": "72px", "max-width": "72px"}}},
+            {"component": "span", "props": {"class": "lbl"}, "text": "小时"},
+        ]),
+        _f_row("通知与合并", [
+            _switch_pair("notify", "发送通知", "g-notify"),
+            _switch_pair("notify_only_matched", "详情页只显示命中", "g-notify_only_matched"),
+            _switch_pair("notify_merge", "合并相邻通知", "g-notify_merge"),
+            {"component": "span", "props": {"class": "lbl"}, "text": "时间窗"},
+            {"component": "VSelect", "props": {"model": "notify_merge_seconds", "items": MERGE_WINDOW_ITEMS,
+             "density": "compact", "variant": "outlined", "hide-details": True,
+             "style": {"width": "120px", "max-width": "120px"}}},
+        ]),
+        _f_row("CloudDrive1", [
+            *_switch_ctl("cd2_enabled", "CloudDrive1 启用"),
+            {"component": "VTextField", "props": {"model": "cd2_host", "density": "compact",
+             "variant": "outlined", "hide-details": True, "placeholder": "http://172.28.1.5:19798",
+             "class": "cd2strm-mono", "style": {"width": "300px", "max-width": "300px"}}},
+            {"component": "span", "props": {"class": "lbl"}, "text": "令牌"},
+            {"component": "VTextField", "props": {"model": "cd2_token", "type": "password",
+             "density": "compact", "variant": "outlined", "hide-details": True, "placeholder": "粘贴 API 令牌",
+             "style": {"width": "220px", "max-width": "220px"}}},
+        ]),
+        _f_row("CloudDrive2", [
+            *_switch_ctl("cd2_enabled2", "CloudDrive2 启用"),
+            {"component": "VTextField", "props": {"model": "cd2_host2", "density": "compact",
+             "variant": "outlined", "hide-details": True, "placeholder": "http://192.168.3.141:29798",
+             "class": "cd2strm-mono", "style": {"width": "300px", "max-width": "300px"}}},
+            {"component": "span", "props": {"class": "lbl"}, "text": "令牌"},
+            {"component": "VTextField", "props": {"model": "cd2_token2", "type": "password",
+             "density": "compact", "variant": "outlined", "hide-details": True, "placeholder": "粘贴 API 令牌",
+             "style": {"width": "220px", "max-width": "220px"}}},
+        ]),
+        _f_row("全局排除目录", [
+            {"component": "span", "props": {"class": "sub"},
+             "text": "对所有目录组生效；命中即跳过，计入「排除」计数"},
+        ]),
+    ]
+    body.extend(_exclude_row(index) for index in range(1, MAX_GLOBAL_EXCLUDES + 1))
+    return _form_box("全局配置", body,
+                     right={"component": "span", "props": {"class": "r"},
+                            "text": "保存后写入 config/CD2StrmSync.json"})
 
 
-def _switch(model: str, label: str, tip: str = "") -> Dict[str, Any]:
-    """构造开关行（字段名只在左侧显示，开关本身不带文字）。"""
-    control = {
-        "component": "VSwitch",
-        "props": {"model": model, "density": "compact", "hide-details": True},
-    }
-    return _form_row(label, control, tip=tip)
+def _rule_card(index: int) -> Dict[str, Any]:
+    """单个目录组的字段（面板体）。固定项按设计稿收成一行说明。"""
+    body: List[Dict[str, Any]] = [
+        _text(rule_key(index, "name"), "组名称", "例如：115 电视剧", width="420px"),
+        _text(rule_key(index, "media_dir"), "源目录（云盘）", "/mnt/CloudNAS/115/media/电视剧",
+              mono=True, tip="r-media_dir"),
+        _text(rule_key(index, "local_dir"), "目的目录（本地）", "/mnt/CloudNAS/strm/media/电视剧",
+              mono=True, tip="r-local_dir"),
+        _textarea(rule_key(index, "exclude_dirs"), "排除子目录", "每行一条绝对路径，留空", "r-exclude_dirs"),
+        _text(rule_key(index, "strm_template"), "strm 模板", DEFAULT_STRM_TEMPLATE,
+              mono=True, tip="r-strm_template"),
+        _text(rule_key(index, "cloud_host"), "strm 播放主机", "192.168.3.202:19798", tip="r-cloud_host"),
+        _text(rule_key(index, "link_exts"), "视频后缀", DEFAULT_LINK_EXTS, tip="r-link_exts"),
+        _text(rule_key(index, "metadata_exts"), "元数据后缀", DEFAULT_METADATA_EXTS, tip="r-metadata_exts"),
+        _f_row("链接与元数据", [
+            _switch_pair(rule_key(index, "update_link"), "更新链接"),
+            _switch_pair(rule_key(index, "update_metadata"), "更新元数据"),
+            _switch_pair(rule_key(index, "metadata_overwrite"), "覆盖元数据"),
+            _switch_pair(rule_key(index, "metadata_skip"), "跳过已存在"),
+        ]),
+        _f_row("删除联动 / 清理无效", [
+            _switch_pair(rule_key(index, "on_delete_remove_link"), "移除链接"),
+            _switch_pair(rule_key(index, "on_delete_remove_metadata"), "移除元数据"),
+            _switch_pair(rule_key(index, "clean_invalid_dir"), "目录"),
+            _switch_pair(rule_key(index, "clean_invalid_link"), "链接"),
+            _switch_pair(rule_key(index, "clean_invalid_metadata"), "元数据"),
+        ]),
+        _f_row("最小链接大小", [
+            {"component": "VTextField", "props": {"model": rule_key(index, "link_min_size"),
+             "type": "number", "min": 0, "max": 102400, "density": "compact", "variant": "outlined",
+             "hide-details": True, "style": {"max-width": "80px"}}},
+            {"component": "span", "props": {"class": "lbl"}, "text": "MB（0＝不限制）"},
+            _switch_pair(rule_key(index, "schedule_enabled"), "本组定时扫描"),
+        ]),
+        _f_row("固定项", [
+            {"component": "span", "props": {"class": "sub"},
+             "text": "链接方式 strm · 内容云端直链 · 映射方式 cd2 · 扫描方式 精确 · 元数据模式 local —— 插件已固定，不提供配置"},
+        ]),
+    ]
+    return {"component": "div", "content": body}
 
 
-def _enable_row(
-    plugin_id: str, api_token: str, scope: str, index: int, enabled: bool
-) -> Dict[str, Any]:
-    """详情页每个路径组折叠头右侧的启用开关（点击后写配置并整页重载）。"""
-    return {
-        "component": "div",
-        "props": {"class": "cd2strm-enable-head"},
-        "content": [
-            {
-                "component": "VSwitch",
-                "props": {
-                    "model-value": bool(enabled),
-                    "color": "primary",
-                    "density": "compact",
-                    "hide-details": True,
-                },
-                "events": {
-                    "change": {
-                        "api": f"plugin/{plugin_id}/toggle?apikey={api_token}",
-                        "method": "post",
-                        "params": {"scope": scope, "index": index, "enabled": not enabled},
-                    }
-                },
-            }
-        ],
-    }
+def _rule_box(index: int, rule: SyncRule, copy_target: Optional[int] = None) -> Dict[str, Any]:
+    """目录组配置面板：面板头（序号 + 组名 + 启用开关）+ 字段 + 复制入口。"""
+    right: Any = {"component": "span", "props": {"class": "r"},
+                  "text": f"{rule.media_dir or '未配置源'} → {rule.local_dir or '未配置目的'}"}
+    box = _form_fold(rule.display_name(index), [_rule_card(index)], right=right,
+                     idx=index + 1, head_switch=rule_key(index, "enabled"))
+    if copy_target is not None:
+        copy_row = {"component": "div", "props": {"class": "cd2strm-f"}, "content": [
+            _field_label("组操作"),
+            {"component": "div", "props": {"class": "cd2strm-frow"},
+             "content": [_copy_button("r", rule_field_names(), index, copy_target, "new_rule_slots")]},
+        ]}
+        box["content"][1]["content"].append(copy_row)
+    return box
 
 
-def _text(
-    model: str,
-    label: str,
-    hint: str = "",
-    password: bool = False,
-    mono: bool = False,
-    tip: str = "",
-) -> Dict[str, Any]:
-    """构造单行输入（mono 为真时用等宽字体，适合路径与后缀）。"""
-    props: Dict[str, Any] = {
-        "model": model,
-        "density": "compact",
-        "variant": "outlined",
-        "hide-details": True,
-        "placeholder": hint,
-    }
-    if password:
-        props["type"] = "password"
-        props["prepend-inner-icon"] = "mdi-key"
-    control = {"component": "VTextField", "props": props}
-    return _form_row(label, control, mono=mono, tip=tip)
+def _organize_box(index: int, rule: OrganizeRule, copy_target: Optional[int] = None) -> Dict[str, Any]:
+    body: List[Dict[str, Any]] = [
+        _text(organize_key(index, "name"), "组名称", "例如：115 电影整理", width="420px"),
+        _text(organize_key(index, "src"), "源目录", "/mnt/CloudNAS/115/media/AAA", mono=True, tip="o-src"),
+        _text(organize_key(index, "dst"), "目标目录", "/mnt/CloudNAS/115/media", mono=True, tip="o-dst"),
+        _textarea(organize_key(index, "exclude_dirs"), "排除子目录", "每行一条绝对路径，留空", "o-exclude_dirs"),
+        _switch_row(organize_key(index, "notify"), "完成后通知", "o-notify"),
+    ]
+    right: Any = {"component": "span", "props": {"class": "r"},
+                  "text": f"{rule.src.strip() or '未配置源'} → {rule.dst.strip() or '未配置目标'}"}
+    box = _form_fold(rule.display_name(index), body, right=right,
+                     idx=index + 1, head_switch=organize_key(index, "enabled"))
+    if copy_target is not None:
+        box["content"][1]["content"].append({"component": "div", "props": {"class": "cd2strm-f"}, "content": [
+            _field_label("组操作"),
+            {"component": "div", "props": {"class": "cd2strm-frow"},
+             "content": [_copy_button("o", organize_field_names(), index, copy_target, "new_organize_slots")]},
+        ]})
+    return box
 
 
-def _number(
-    model: str, label: str, min_value: int = 0, max_value: int = 9999, tip: str = ""
-) -> Dict[str, Any]:
-    """构造数字输入。"""
-    control = {
-        "component": "VTextField",
-        "props": {
-            "model": model,
-            "type": "number",
-            "min": min_value,
-            "max": max_value,
-            "density": "compact",
-            "variant": "outlined",
-            "hide-details": True,
-        },
-    }
-    return _form_row(label, control, tip=tip)
-
-
-def _select(
-    model: str, label: str, items: List[Dict[str, str]], tip: str = ""
-) -> Dict[str, Any]:
-    """构造下拉选择。"""
-    control = {
-        "component": "VSelect",
-        "props": {
-            "model": model,
-            "items": items,
-            "density": "compact",
-            "variant": "outlined",
-            "hide-details": True,
-        },
-    }
-    return _form_row(label, control, tip=tip)
-
-
-def _textarea(model: str, label: str, hint: str = "", tip: str = "") -> Dict[str, Any]:
-    """构造多行输入。"""
-    control = {
-        "component": "VTextarea",
-        "props": {
-            "model": model,
-            "rows": 2,
-            "density": "compact",
-            "variant": "outlined",
-            "hide-details": True,
-            "placeholder": hint,
-        },
-    }
-    return _form_row(label, control, tip=tip)
-
-
-
+def _mirror_box(index: int, rule: MirrorRule, copy_target: Optional[int] = None) -> Dict[str, Any]:
+    body: List[Dict[str, Any]] = [
+        _text(mirror_key(index, "name"), "组名称", "例如：115 国产剧镜像", width="420px"),
+        _text(mirror_key(index, "path1"), "监听目录", "/mnt/CloudNAS/strm/media", mono=True, tip="d-path1"),
+        _text(mirror_key(index, "path2"), "镜像目录", "/mnt/CloudNAS/115/media", mono=True, tip="d-path2"),
+        _text(mirror_key(index, "path3"), "回收站", "/mnt/CloudNAS/115/media/media_回收站", mono=True, tip="d-path3"),
+        _text(mirror_key(index, "media_exts"), "媒体后缀", DEFAULT_LINK_EXTS, tip="d-media_exts"),
+        _textarea(mirror_key(index, "protect"), "保护白名单", "每行一条：文件夹名 / 无后缀文件名 / .后缀 / 文件名+后缀", "d-protect"),
+        _switch_row(mirror_key(index, "notify"), "完成后通知", "d-notify"),
+    ]
+    right: Any = {"component": "span", "props": {"class": "r"},
+                  "text": f"监听 {rule.path1.strip() or '未配置'} · 保护 {len(rule.protect_list)} 项"}
+    box = _form_fold(rule.display_name(index), body, right=right,
+                     idx=index + 1, head_switch=mirror_key(index, "enabled"))
+    if copy_target is not None:
+        box["content"][1]["content"].append({"component": "div", "props": {"class": "cd2strm-f"}, "content": [
+            _field_label("组操作"),
+            {"component": "div", "props": {"class": "cd2strm-frow"},
+             "content": [_copy_button("d", mirror_field_names(), index, copy_target, "new_mirror_slots")]},
+        ]})
+    return box
 
 
 def build_form(
@@ -1101,44 +946,44 @@ def build_form(
     organize_rules: Optional[List[OrganizeRule]] = None,
     mirror_rules: Optional[List[MirrorRule]] = None,
 ) -> Dict[str, Any]:
-    """构建插件配置表单。
-
-    顶部是视图菜单（STRM 同步配置 / 媒体整理配置 / 镜像移动配置），各组内容用 show 表达式切换：
-    配置页（FormRender）不支持 events，用表单字段 config_view 驱动显示是最稳妥的切法。
-    """
+    """构建插件配置表单（方案A GitHub 式）。"""
     organize_rules = organize_rules or []
     mirror_rules = mirror_rules or []
-    sync_content: List[Dict[str, Any]] = [
-        _global_exclude_card(),
-        _enabled_card(),
-        _connection_card(config),
-        _schedule_card(),
-        _run_card(),
-    ]
+    sync_content: List[Dict[str, Any]] = [_global_config_box(config)]
     for index, rule in enumerate(rules):
         copy_target = len(rules) if len(rules) < MAX_RULES else None
-        if index:
-            # 展开后组与组之间用上一组的颜色画一条横线
-            sync_content.append(_group_divider(index - 1))
-        sync_content.append(_rule_fold(index, rule, copy_target))
+        sync_content.append(_rule_box(index, rule, copy_target))
     if len(rules) < MAX_RULES:
-        sync_content.append(_new_rule_fold(len(rules)))
-    organize_content: List[Dict[str, Any]] = [_organize_card()]
+        sync_content.append(_new_group_fold(title="新建目录组", index=len(rules), prefix="r",
+                                            fields=rule_field_names(), slot_flag="new_rule_slots",
+                                            body=_rule_card(len(rules))))
+    organize_content: List[Dict[str, Any]] = [
+        _form_box("总开关", [
+            _switch_row("organize_enabled", "启用媒体整理"),
+            _switch_row("organize_notify", "完成后通知"),
+        ], right={"component": "span", "props": {"class": "r"}, "text": "与 STRM 同步完全隔离"}),
+    ]
     for index, rule in enumerate(organize_rules):
-        if index:
-            organize_content.append(_group_divider(index - 1))
         copy_target = len(organize_rules) if len(organize_rules) < MAX_ORGANIZE_RULES else None
-        organize_content.append(_organize_group_fold(index, rule, copy_target))
+        organize_content.append(_organize_box(index, rule, copy_target))
     if len(organize_rules) < MAX_ORGANIZE_RULES:
-        organize_content.append(_new_organize_fold(len(organize_rules)))
-    mirror_content: List[Dict[str, Any]] = [_mirror_card()]
+        organize_content.append(_new_group_fold(title="新建整理组", index=len(organize_rules), prefix="o",
+                                                fields=organize_field_names(), slot_flag="new_organize_slots",
+                                                body=_organize_body(len(organize_rules))))
+    mirror_content: List[Dict[str, Any]] = [
+        _form_box("总开关", [
+            _switch_row("mirror_enabled", "启用镜像移动"),
+            _switch_row("mirror_dry_run", "预演模式", sub="开启时只记录「将要移动什么」，不真正移动文件"),
+            _switch_row("mirror_notify", "完成后通知"),
+        ]),
+    ]
     for index, rule in enumerate(mirror_rules):
-        if index:
-            mirror_content.append(_group_divider(index - 1))
         copy_target = len(mirror_rules) if len(mirror_rules) < MAX_MIRROR_RULES else None
-        mirror_content.append(_mirror_group_fold(index, rule, copy_target))
+        mirror_content.append(_mirror_box(index, rule, copy_target))
     if len(mirror_rules) < MAX_MIRROR_RULES:
-        mirror_content.append(_new_mirror_fold(len(mirror_rules)))
+        mirror_content.append(_new_group_fold(title="新建镜像组", index=len(mirror_rules), prefix="d",
+                                              fields=mirror_field_names(), slot_flag="new_mirror_slots",
+                                              body=_mirror_body(len(mirror_rules))))
     content: List[Dict[str, Any]] = [
         _form_style_block(),
         _config_view_toggle(),
@@ -1150,853 +995,751 @@ def build_form(
     return _apply_inline_styles(form)
 
 
-def _enabled_card() -> Dict[str, Any]:
-    """启用插件卡片（含「保存后立即执行一次」）。"""
-    return _form_card(
-        "启用插件",
-        [
-            _switch("enabled", "启用插件"),
-            _switch("onlyonce", "保存后立即扫描一次", "g-onlyonce"),
-        ],
-    )
-
-
-def _connection_card(config: Dict[str, Any]) -> Dict[str, Any]:
-    """连接与地址卡片（CloudDrive1 / CloudDrive2，两个地址共用同一套目录规则）。"""
-    del config
-    return _form_card(
-        "连接与地址",
-        [
-            _form_section(
-                "CloudDrive1",
-                [
-                    _text("cd2_host", "地址", "http://172.17.0.1:19798"),
-                    _text("cd2_token", "令牌", "粘贴 API 令牌", password=True),
-                ],
-                header_extra=[_header_switch("cd2_enabled")],
-            ),
-            _form_section(
-                "CloudDrive2",
-                [
-                    _text("cd2_host2", "地址", "http://192.168.3.111:19798"),
-                    _text("cd2_token2", "令牌", "粘贴 API 令牌", password=True),
-                ],
-                header_extra=[_header_switch("cd2_enabled2")],
-            ),
-        ],
-    )
-
-
-def _run_card() -> Dict[str, Any]:
-    """通知卡片（通知开关 + 详情页通知合并显示）。"""
-    return _form_card(
-        "通知",
-        [
-            _form_section(
-                "通知",
-                [
-                    _switch("notify", "发送通知", "g-notify"),
-                    _switch("notify_only_matched", "详情页只显示命中通知", "g-notify_only_matched"),
-                ],
-            ),
-            _form_section(
-                "详情页通知显示",
-                [
-                    _switch("notify_merge", "合并相邻通知", "g-notify_merge"),
-                    _select(
-                        "notify_merge_seconds",
-                        "合并时间窗",
-                        MERGE_WINDOW_ITEMS,
-                        "g-notify_merge_seconds",
-                    ),
-                ],
-            ),
-        ],
-    )
-
-
-def _schedule_card() -> Dict[str, Any]:
-    """全局定时扫描卡片。"""
-    return _form_card(
-        "定时扫描",
-        [
-            _form_section(
-                "全局",
-                [
-                    _switch(
-                        "global_schedule_enabled", "启用定时扫描", "g-global_schedule_enabled"
-                    ),
-                    _number(
-                        "global_schedule_hours",
-                        "扫描间隔（小时）",
-                        1,
-                        168,
-                        "g-global_schedule_hours",
-                    ),
-                ],
-            )
-        ],
-    )
-
-
-def _copy_button(
-    prefix: str, fields: List[str], source_index: int, target_index: int, slot_flag: str
-) -> Dict[str, Any]:
-    """通用的「复制这一组」按钮：把本组全部字段写进下方的新建槽位。
-
-    纯前端赋值（与全局排除目录的「＋」同一套机制）：不调用接口、不改已保存的配置，
-    用户检查完再按保存，才会真正多出一组。prefix 是键前缀（r / o / d）。
-    """
-    assignments = "; ".join(
-        f"{prefix}{target_index}_{name} = {prefix}{source_index}_{name}" for name in fields
-    )
-    show_slot = (
-        f"{slot_flag} = Math.max("
-        f"(typeof {slot_flag} === 'undefined' ? 0 : {slot_flag}), 1)"
-    )
-    return {
-        "component": "span",
-        "props": {
-            "class": "cd2strm-copy-btn",
-            "title": "把这一组的全部设置复制到下方「新建目录组」，保存后生效",
-            "onClick": f"(event) => {{ {assignments}; {show_slot}; }}",
-        },
-        "text": "复制这一组",
-    }
-
-
-def _rule_copy_button(source_index: int, target_index: int) -> Dict[str, Any]:
-    """STRM 目录组的「复制这一组」（键前缀 r）。"""
-    return _copy_button("r", rule_field_names(), source_index, target_index, "new_rule_slots")
-
-
-def _organize_copy_row(index: int, target_index: int) -> Dict[str, Any]:
-    """整理组的「复制这一组」（键前缀 o）。"""
-    return _group_copy_row("o", organize_field_names(), index, target_index, "new_organize_slots")
-
-
-def _mirror_copy_row(index: int, target_index: int) -> Dict[str, Any]:
-    """镜像组的「复制这一组」（键前缀 d）。"""
-    return _group_copy_row("d", mirror_field_names(), index, target_index, "new_mirror_slots")
-
-
-def _group_copy_row(
-    prefix: str,
-    fields: List[str],
-    source_index: int,
-    target_index: int,
-    slot_flag: str,
-    hint: str = "要再建一组同样的？",
-) -> Dict[str, Any]:
-    """组卡片下方的复制入口（配置页专用）。"""
-    return {
-        "component": "div",
-        "props": {"class": "cd2strm-copy-row"},
-        "content": [
-            {"component": "span", "props": {"class": "cd2strm-copy-hint"}, "text": hint},
-            _copy_button(prefix, fields, source_index, target_index, slot_flag),
-        ],
-    }
-
-
-def _new_group_fold(
-    *,
-    title: str,
-    index: int,
-    prefix: str,
-    fields: List[str],
-    slot_flag: str,
-    body: Dict[str, Any],
-    hint: str,
-) -> Dict[str, Any]:
-    """通用的「新建槽位」：默认隐藏，点任意一组的「复制这一组」后才出现。"""
-    guard = f"(typeof {slot_flag} === 'undefined' ? 0 : {slot_flag})"
-    clear = "; ".join(f"{prefix}{index}_{name} = ''" for name in fields) + f"; {slot_flag} = 0"
-    return {
-        "component": "div",
-        "props": {"class": "cd2strm-rule-fold cd2strm-new-fold", "show": f"{guard} >= 1"},
-        "content": [
-            {
-                "component": "div",
-                "props": {"class": "cd2strm-new-head"},
-                "content": [
-                    {"component": "span", "props": {"class": "cd2strm-rname"}, "text": title},
-                    _chip("保存后生效", "primary"),
-                    {"component": "span", "props": {"class": "cd2strm-copy-hint"}, "text": hint},
-                    {"component": "span", "props": {"class": "cd2strm-sp"}},
-                    {
-                        "component": "span",
-                        "props": {
-                            "class": "cd2strm-copy-btn",
-                            "title": "清空这个槽位（不保存就不会创建）",
-                            "onClick": f"(event) => {{ {clear}; }}",
-                        },
-                        "text": "清空槽位",
-                    },
-                ],
-            },
-            body,
-        ],
-    }
-
-
-def _new_organize_fold(index: int) -> Dict[str, Any]:
-    """整理页的新建槽位。"""
-    return _new_group_fold(
-        title="新建整理组",
-        index=index,
-        prefix="o",
-        fields=organize_field_names(),
-        slot_flag="new_organize_slots",
-        body=_organize_body(index),
-        hint="上面任意一组点「复制这一组」会把内容填到这里；留空则不会被创建",
-    )
-
-
-def _new_mirror_fold(index: int) -> Dict[str, Any]:
-    """镜像页的新建槽位。"""
-    return _new_group_fold(
-        title="新建镜像组",
-        index=index,
-        prefix="d",
-        fields=mirror_field_names(),
-        slot_flag="new_mirror_slots",
-        body=_mirror_body(index),
-        hint="上面任意一组点「复制这一组」会把内容填到这里；留空则不会被创建",
-    )
-
-
-def _rule_copy_row(index: int, target_index: int) -> Dict[str, Any]:
-    """目录组下方的复制入口（配置页专用）。"""
-    return {
-        "component": "div",
-        "props": {"class": "cd2strm-copy-row"},
-        "content": [
-            {
-                "component": "span",
-                "props": {"class": "cd2strm-copy-hint"},
-                "text": "要再建一组同样的？",
-            },
-            _rule_copy_button(index, target_index),
-        ],
-    }
-
-
-def _new_rule_fold(index: int) -> Dict[str, Any]:
-    """配置页的新建槽位：默认隐藏，点任意一组的「复制这一组」后才出现。"""
-    guard = "(typeof new_rule_slots === 'undefined' ? 0 : new_rule_slots)"
-    clear = (
-        "; ".join(f"r{index}_{name} = ''" for name in rule_field_names())
-        + "; new_rule_slots = 0"
-    )
-    return {
-        "component": "div",
-        "props": {"class": "cd2strm-rule-fold cd2strm-new-fold", "show": f"{guard} >= 1"},
-        "content": [
-            {
-                "component": "div",
-                "props": {"class": "cd2strm-new-head"},
-                "content": [
-                    {"component": "span", "props": {"class": "cd2strm-rname"}, "text": "新建目录组"},
-                    _chip("保存后生效", "primary"),
-                    {
-                        "component": "span",
-                        "props": {"class": "cd2strm-copy-hint"},
-                        "text": "上面任意一组点「复制这一组」会把内容填到这里；留空则不会被创建",
-                    },
-                    {"component": "span", "props": {"class": "cd2strm-sp"}},
-                    {
-                        "component": "span",
-                        "props": {
-                            "class": "cd2strm-copy-btn",
-                            "title": "清空这个槽位（不保存就不会创建）",
-                            "onClick": f"(event) => {{ {clear}; }}",
-                        },
-                        "text": "清空槽位",
-                    },
-                ],
-            },
-            _rule_card(index),
-        ],
-    }
-
-
-def _rule_fold(index: int, rule: SyncRule, copy_target: Optional[int] = None) -> Dict[str, Any]:
-    """把单个目录组包成可独立折叠的区块：默认全部折叠，点开才显示设置项。"""
-    body: List[Dict[str, Any]] = [_rule_card(index)]
-    if copy_target is not None:
-        body.append(_rule_copy_row(index, copy_target))
-    return {
-        "component": "details",
-        "props": {
-            "class": "cd2strm-rule-fold",
-            "style": _accent_border(_group_accent(index), "1.5px", 0.6),
-        },
-        "content": [
-            _rule_summary(index, rule),
-            *body,
-        ],
-    }
-
-
-# 各区块外框的配色：不同区块不同颜色（目录组用组标识色）。rgba 直接算好写死，
-# 避免在模块顶部调用后面才定义的 _tint()。
-BLOCK_BORDERS: Dict[str, Dict[str, Any]] = {
-    "conn": {"border": "1px solid rgba(14,165,233,.55)"},    # 连接状态 / 状态行（青）
-    "others": {"border": "1px solid rgba(139,92,246,.55)"},  # 未匹配卡片（紫）
-    # 说明：记录区 / CD2 通知区这两个「组内框」按用户要求不再着色（2026-09-20），
-    # 它们仍各自有中性色的内层滚动框做分区。
-}
-# 配置页各卡片的配色（按调用顺序取用）
-FORM_CARD_COLORS: Dict[str, str] = {
-    "启用插件": "#10b981",
-    "连接与地址": "#0ea5e9",
-    "通知": "#f59e0b",
-    "定时扫描": "#06b6d4",
-    "全局排除目录": "#8b5cf6",
-    "媒体整理": "#3b82f6",
-    "镜像移动": "#ec4899",
-}
-
-
-def _accent_border(color: str, width: str = "1px", alpha: float = 0.55) -> Dict[str, Any]:
-    """按标识色给区块外框上色（内联样式，宿主一定生效）。"""
-    return {"border": f"{width} solid {_tint(color, alpha)}"}
-
-
-def _group_accent(index: int) -> str:
-    """目录组的标识色（与详情页同一套调色板）。"""
-    return GROUP_COLORS[index % len(GROUP_COLORS)]
-
-
-def _group_summary_style(index: int) -> Dict[str, Any]:
-    """折叠头的整行淡底（标识色 18%）。"""
-    return {"background": _tint(_group_accent(index), 0.18)}
-
-
-def _group_divider(index: int) -> Dict[str, Any]:
-    """组与组之间的彩色横线（用上一组的标识色），展开后一眼看出分界。"""
-    return {
-        "component": "div",
-        "props": {
-            "class": "cd2strm-rule-divider",
-            "style": {
-                "height": "3px",
-                "border-radius": "2px",
-                "background": _group_accent(index),
-                "opacity": "0.55",
-                "margin": "12px 0 4px",
-            },
-        },
-        # 带一个隐藏子节点：某些渲染器会跳过没有 content 的节点，这里做个保险
-        "content": [{"component": "span", "props": {"style": {"display": "none"}}}],
-    }
-
-
-def _stripe_node(index: int) -> Dict[str, Any]:
-    """折叠头左侧的标识色竖条。"""
-    return {
-        "component": "span",
-        "props": {"class": "cd2strm-stripe", "style": {"background": _group_accent(index), "width": "5px"}},
-    }
-
-
-def _rule_summary(index: int, rule: SyncRule) -> Dict[str, Any]:
-    """目录组的折叠头：序号、备注名、当前设置徽章与「源目录 → 目的目录」。
-
-    这里取保存后的配置值（不做表单模型绑定），保证渲染一定成功；
-    修改并保存后重新打开配置页，折叠头即显示新值。
-    """
-    title = f"目录组 {index + 1}"
-    if rule.name:
-        title = f"{title}：{rule.name}"
-    paths = f"{rule.media_dir or '未配置源目录'} → {rule.local_dir or '未配置目的目录'}"
-    chips = [
-        _chip(_chip_label("process_mode", rule.process_mode), "primary"),
-        _chip(_chip_label("link_mode", rule.link_mode)),
-        _chip(_chip_label("strm_mode", rule.strm_mode)),
-        _chip(f"定时扫描{'开' if rule.schedule_enabled else '关'}"),
-    ]
-    return {
-        "component": "summary",
-        "props": {"class": "cd2strm-rule-summary", "style": _group_summary_style(index)},
-        "content": [
-            _stripe_node(index),
-            {
-                "component": "div",
-                "props": {"class": "cd2strm-rmeta"},
-                "content": [
-                    {
-                        "component": "div",
-                        "props": {"class": "cd2strm-rname"},
-                        "content": [{"component": "span", "text": title}, *chips],
-                    },
-                    {
-                        "component": "div",
-                        "props": {"class": "cd2strm-rpath"},
-                        "text": paths,
-                    },
-                ],
-            },
-        ],
-    }
-
-
-def _rule_card(index: int) -> Dict[str, Any]:
-    """单个目录组的设置卡片（6 个分区：目录 / 处理方式 / 元数据 / 链接与后缀 / 挂载与高级 / 清理与联动）。"""
-    return {
-        "component": "div",
-        "props": {"class": "cd2strm-rbody"},
-        "content": [
-            _form_section(
-                "目录",
-                [
-                    _text(rule_key(index, "name"), "备注名称", "例如：115 电影"),
-                    _text(
-                        rule_key(index, "media_dir"),
-                        "源目录",
-                        "/mnt/cd2-mount/115/media",
-                        mono=True,
-                        tip="r-media_dir",
-                    ),
-                    _text(
-                        rule_key(index, "local_dir"),
-                        "目的目录",
-                        "/media_auto_symlink/cd2/115/media",
-                        mono=True,
-                        tip="r-local_dir",
-                    ),
-                    _textarea(
-                        rule_key(index, "exclude_dirs"),
-                        "排除目录",
-                        "/mnt/cd2-mount/115/media/tg/整理前",
-                        tip="r-exclude_dirs",
-                    ),
-                ],
-            ),
-            _form_section(
-                "扫描方式",
-                [
-                    _select(
-                        rule_key(index, "process_mode"),
-                        "扫描方式",
-                        PROCESS_MODES,
-                        "r-process_mode",
-                    ),
-                    _switch(rule_key(index, "update_link"), "更新已有链接", "r-update_link"),
-                    _switch(
-                        rule_key(index, "update_metadata"),
-                        "更新已有元数据",
-                        "r-update_metadata",
-                    ),
-                    _switch(
-                        rule_key(index, "schedule_enabled"),
-                        "本组定时扫描",
-                        "r-schedule_enabled",
-                    ),
-                ],
-            ),
-            _form_section(
-                "元数据",
-                [
-                    _select(
-                        rule_key(index, "metadata_mode"),
-                        "元数据来源",
-                        METADATA_MODES,
-                        "r-metadata_mode",
-                    ),
-                    _switch(
-                        rule_key(index, "metadata_overwrite"),
-                        "覆盖已有元数据",
-                        "r-metadata_overwrite",
-                    ),
-                    _switch(
-                        rule_key(index, "metadata_skip"),
-                        "跳过已存在元数据",
-                        "r-metadata_skip",
-                    ),
-                    _text(
-                        rule_key(index, "metadata_exts"),
-                        "元数据后缀",
-                        DEFAULT_METADATA_EXTS,
-                        tip="r-metadata_exts",
-                    ),
-                ],
-            ),
-            _form_section(
-                "链接与后缀",
-                [
-                    _select(rule_key(index, "link_mode"), "链接方式", LINK_MODES, "r-link_mode"),
-                    _select(rule_key(index, "strm_mode"), "strm 内容", STRM_MODES, "r-strm_mode"),
-                    _text(
-                        rule_key(index, "strm_template"),
-                        "strm 模板",
-                        DEFAULT_STRM_TEMPLATE,
-                        mono=True,
-                        tip="r-strm_template",
-                    ),
-                    _text(
-                        rule_key(index, "link_exts"),
-                        "视频后缀",
-                        DEFAULT_LINK_EXTS,
-                        tip="r-link_exts",
-                    ),
-                    _number(
-                        rule_key(index, "link_min_size"),
-                        "生成链接的最小体积（MB）",
-                        0,
-                        102400,
-                        "r-link_min_size",
-                    ),
-                ],
-            ),
-            _form_section(
-                "挂载与高级",
-                [
-                    _select(
-                        rule_key(index, "mount_type"),
-                        "路径映射方式",
-                        MOUNT_TYPES,
-                        "r-mount_type",
-                    ),
-                    _text(
-                        rule_key(index, "cloud_host"),
-                        "strm 播放主机",
-                        "192.168.3.111:19798",
-                        tip="r-cloud_host",
-                    ),
-                    _text(
-                        rule_key(index, "cd2_root"),
-                        "cd2 根目录",
-                        "/mnt/cd2-mount",
-                        mono=True,
-                        tip="r-cd2_root",
-                    ),
-                    _text(rule_key(index, "alist_root"), "alist 根目录", "", tip="r-alist_root"),
-                ],
-            ),
-            _form_section(
-                "清理与联动",
-                [
-                    _switch(
-                        rule_key(index, "clean_invalid_dir"),
-                        "清理无效目录",
-                        "r-clean_invalid_dir",
-                    ),
-                    _switch(
-                        rule_key(index, "clean_invalid_link"),
-                        "清理无效链接",
-                        "r-clean_invalid_link",
-                    ),
-                    _switch(
-                        rule_key(index, "clean_invalid_metadata"),
-                        "清理无效元数据",
-                        "r-clean_invalid_metadata",
-                    ),
-                    _switch(
-                        rule_key(index, "on_delete_remove_link"),
-                        "删除时移除链接",
-                        "r-on_delete_remove_link",
-                    ),
-                    _switch(
-                        rule_key(index, "on_delete_remove_metadata"),
-                        "删除时移除元数据",
-                        "r-on_delete_remove_metadata",
-                    ),
-                ],
-            ),
-        ],
-    }
-
-
-def _config_view_toggle() -> Dict[str, Any]:
-    """配置页顶部的视图菜单：STRM 同步配置 / 媒体整理配置。
-
-    用原生 span + onClick 字符串改表单模型：FormRender 会把 props 里以 on 开头、值为字符串的
-    键编译成处理函数（`with(model){ (expr)(event) }`），因此不依赖任何 Vuetify 组件的注册情况
-    （实测 VBtnToggle 不支持 items、VTabs 在实机上也没渲染出来）。高亮状态通过 class 表达式驱动。
-    """
-    def tab(title: str, value: str) -> Dict[str, Any]:
-        return {
-            "component": "span",
-            "props": {
-                "class": "{{config_view == '%s' ? 'cd2strm-view-tab cd2strm-view-tab-on' : 'cd2strm-view-tab'}}"
-                % value,
-                "style": {"margin-right": "6px"},
-                "onClick": "(event) => { config_view = '%s'; }" % value,
-            },
-            "text": title,
-        }
-
-    return {
-        "component": "div",
-        "props": {
-            "class": "cd2strm-view-toggle",
-            "style": {"margin-bottom": "10px"},
-        },
-        "content": [
-            tab("STRM 同步配置", "sync"),
-            tab("媒体整理配置", "organize"),
-            tab("镜像移动配置", "mirror"),
-        ],
-    }
-
-
-def _view_wrap(view: str, content: List[Dict[str, Any]]) -> Dict[str, Any]:
-    """把一个视图的内容包起来，按 config_view 显示/隐藏。"""
-    return {
-        "component": "div",
-        "props": {
-            "class": "cd2strm-view",
-            "show": "{{config_view == '%s'}}" % view,
-        },
-        "content": content,
-    }
-
-
-def _organize_card() -> Dict[str, Any]:
-    """媒体整理的全局卡片（与 STRM 同步完全隔离）。"""
-    return _form_card(
-        "媒体整理",
-        [
-            _form_section(
-                "总开关",
-                [
-                    _switch("organize_enabled", "启用媒体整理"),
-                    _switch("organize_notify", "完成后通知"),
-                ],
-            )
-        ],
-    )
-
-
-def _organize_summary(index: int, rule: OrganizeRule) -> Dict[str, Any]:
-    """整理组的折叠头：名称、当前设置徽章与「整理源目录 → 整理目的目录」。"""
-    title = f"整理组 {index + 1}"
-    if rule.name.strip():
-        title = f"{title}：{rule.name.strip()}"
-    src = rule.src.strip() or "未配置源目录"
-    dst = rule.dst.strip() or "未配置目的目录"
-    chips = [
-        _chip("通知开" if rule.notify else "通知关", "primary" if rule.notify else "grey"),
-    ]
-    return {
-        "component": "summary",
-        "props": {"class": "cd2strm-rule-summary", "style": _group_summary_style(index)},
-        "content": [
-            _stripe_node(index),
-            {
-                "component": "div",
-                "props": {"class": "cd2strm-rmeta"},
-                "content": [
-                    {
-                        "component": "div",
-                        "props": {"class": "cd2strm-rname"},
-                        "content": [{"component": "span", "text": title}, *chips],
-                    },
-                    {
-                        "component": "div",
-                        "props": {"class": "cd2strm-rpath"},
-                        "text": f"{src} → {dst}",
-                    },
-                ],
-            }
-        ],
-    }
-
-
 def _organize_body(index: int) -> Dict[str, Any]:
-    """整理组的设置区：目录 / 整理方式 / 整理行为。"""
-    return {
-        "component": "div",
-        "props": {"class": "cd2strm-rbody"},
-        "content": [
-            _form_section(
-                "目录",
-                [
-                    _text(organize_key(index, "name"), "备注名称", "例如：115 电影整理"),
-                    _text(organize_key(index, "src"), "源目录", "", mono=True, tip="o-src"),
-                    _text(organize_key(index, "dst"), "目的目录", "", mono=True, tip="o-dst"),
-                    _text(
-                        organize_key(index, "cd2_root"),
-                        "CD2 根目录",
-                        "/mnt/cd2-mount",
-                        mono=True,
-                        tip="o-cd2_root",
-                    ),
-                    _textarea(
-                        organize_key(index, "exclude_dirs"),
-                        "排除目录",
-                        "",
-                        tip="o-exclude_dirs",
-                    ),
-                ],
-            ),
-            _form_section(
-                "插件自身行为",
-                [
-                    _switch(organize_key(index, "notify"), "完成后通知", "o-notify"),
-                    _form_row(
-                        "整理规则来源",
-                        _text_node(
-                            "整理模式 / 刮削 / 类型目录 / 分类目录 / 重命名 / 同名覆盖"
-                            "由 MoviePilot「目录配置」决定",
-                            "text-caption",
-                        ),
-                    ),
-                ],
-            ),
-        ],
-    }
-
-
-def _organize_group_fold(
-    index: int, rule: OrganizeRule, copy_target: Optional[int] = None
-) -> Dict[str, Any]:
-    """一个整理组的可折叠区块（默认折叠）；copy_target 有值时在下方给出复制入口。"""
-    body: List[Dict[str, Any]] = [_organize_body(index)]
-    if copy_target is not None:
-        body.append(_organize_copy_row(index, copy_target))
-    return {
-        "component": "details",
-        "props": {"class": "cd2strm-rule-fold", "style": _accent_border(_group_accent(index), "1.5px", 0.6)},
-        "content": [_organize_summary(index, rule), *body],
-    }
-
-
-def _mirror_card() -> Dict[str, Any]:
-    """镜像移动的全局卡片（与 STRM 同步、媒体整理完全隔离）。"""
-    return _form_card(
-        "镜像移动",
-        [
-            _form_section(
-                "总开关",
-                [
-                    _switch("mirror_enabled", "启用镜像移动"),
-                    _switch("mirror_dry_run", "预演模式（只记录，不移动）"),
-                    _switch("mirror_notify", "完成后通知"),
-                ],
-            )
-        ],
-    )
-
-
-def _mirror_summary(index: int, rule: MirrorRule) -> Dict[str, Any]:
-    """镜像组的折叠头：名称、徽章与「监听目录 → 镜像目录 → 回收站」。"""
-    title = f"镜像组 {index + 1}"
-    if rule.name.strip():
-        title = f"{title}：{rule.name.strip()}"
-    paths = " → ".join(
-        [
-            rule.path1.strip() or "未配置监听目录",
-            rule.path2.strip() or "未配置镜像目录",
-            rule.path3.strip() or "未配置回收站",
-        ]
-    )
-    chips = [
-        _chip("已启用" if rule.enabled else "未启用", "success" if rule.enabled else "grey"),
-        _chip(f"保护 {len(rule.protect_list)} 项", "primary" if rule.protect_list else "grey"),
-    ]
-    return {
-        "component": "summary",
-        "props": {"class": "cd2strm-rule-summary", "style": _group_summary_style(index)},
-        "content": [
-            _stripe_node(index),
-            {
-                "component": "div",
-                "props": {"class": "cd2strm-rmeta"},
-                "content": [
-                    {
-                        "component": "div",
-                        "props": {"class": "cd2strm-rname"},
-                        "content": [{"component": "span", "text": title}, *chips],
-                    },
-                    {"component": "div", "props": {"class": "cd2strm-rpath"}, "text": paths},
-                ],
-            }
-        ],
-    }
+    """整理组新建槽位字段（与 _organize_box 的 body 同构）。"""
+    return {"component": "div", "content": [
+        _text(organize_key(index, "name"), "组名称", "例如：115 电影整理", width="420px"),
+        _text(organize_key(index, "src"), "源目录", "/mnt/CloudNAS/115/media/AAA", mono=True, tip="o-src"),
+        _text(organize_key(index, "dst"), "目标目录", "/mnt/CloudNAS/115/media", mono=True, tip="o-dst"),
+        _textarea(organize_key(index, "exclude_dirs"), "排除子目录", "每行一条绝对路径，留空", "o-exclude_dirs"),
+        _switch_row(organize_key(index, "notify"), "完成后通知", "o-notify"),
+    ]}
 
 
 def _mirror_body(index: int) -> Dict[str, Any]:
-    """镜像组的设置区：目录（三项路径）/ 保护白名单 / 通知。"""
+    """镜像组新建槽位字段（与 _mirror_box 的 body 同构）。"""
+    return {"component": "div", "content": [
+        _text(mirror_key(index, "name"), "组名称", "例如：115 国产剧镜像", width="420px"),
+        _text(mirror_key(index, "path1"), "监听目录", "/mnt/CloudNAS/strm/media", mono=True, tip="d-path1"),
+        _text(mirror_key(index, "path2"), "镜像目录", "/mnt/CloudNAS/115/media", mono=True, tip="d-path2"),
+        _text(mirror_key(index, "path3"), "回收站", "/mnt/CloudNAS/115/media/media_回收站", mono=True, tip="d-path3"),
+        _text(mirror_key(index, "media_exts"), "媒体后缀", DEFAULT_LINK_EXTS, tip="d-media_exts"),
+        _textarea(mirror_key(index, "protect"), "保护白名单", "每行一条：文件夹名 / 无后缀文件名 / .后缀 / 文件名+后缀", "d-protect"),
+        _switch_row(mirror_key(index, "notify"), "完成后通知", "d-notify"),
+    ]}
+
+
+# ================================================================ 详情页底层工具
+
+def _split_path(path: str) -> Tuple[str, str]:
+    head, _, tail = str(path or "").rpartition("/")
+    return head, tail
+
+
+def _time_seconds(text: str) -> Optional[int]:
+    """MM-DD HH:MM:SS → 绝对秒（按日期序数，跨午夜/跨月可比）。"""
+    try:
+        date_part, clock = str(text).split(" ")
+        month, day = (int(item) for item in date_part.split("-"))
+        hour, minute, second = (int(item) for item in clock.split(":"))
+        today = _date.today()
+        try:
+            _date(today.year, month, day)
+        except ValueError:
+            # 平年没有 2-29（以及任何非法日号）：退到该月 28 日参与排序，
+            # 而不是把整条时间戳判成不可解析——那会让合并与配对静默失效
+            day = min(day, 28)
+        ordinal = _date(today.year, month, day).toordinal()
+        # 日志只有 MM-DD：跨年瞬间本年 1-1 会排在去年 12-31 之前，
+        # 明显「未来」的时间戳按去年重算，保证合并与配对不被跨年数据打乱
+        if (ordinal - today.toordinal()) * 86400 > _FUTURE_SKEW_SECONDS:
+            ordinal = _date(today.year - 1, month, day).toordinal()
+    except (ValueError, AttributeError):
+        return None
+    return ordinal * 86400 + (hour * 60 + minute) * 60 + second
+
+
+def _merge_kind(event: Dict[str, Any]) -> str:
+    if event.get("own_move"):
+        return "move"
+    return str(event.get("change_type") or "")
+
+
+def _merge_events(events: List[Dict[str, Any]], seconds: int) -> List[List[Dict[str, Any]]]:
+    """相邻「同目录 + 同类型」通知合并成组（events 最新在前）。"""
+    if seconds <= 0:
+        return [[event] for event in events]
+    groups: List[Dict[str, Any]] = []
+    for event in events:
+        stamp = _time_seconds(str(event.get("time") or ""))
+        key = (_merge_kind(event), _split_path(str(event.get("path") or ""))[0])
+        if groups:
+            current = groups[-1]
+            if (current["key"] == key and stamp is not None and current["last"] is not None
+                    and abs(current["last"] - stamp) <= seconds
+                    and abs(current["first"] - stamp) <= MERGE_SPAN_LIMIT):
+                current["rows"].append(event)
+                current["last"] = stamp
+                continue
+        groups.append({"key": key, "rows": [event], "first": stamp, "last": stamp})
+    return [item["rows"] for item in groups]
+
+
+def _merge_actions(actions: List[Dict[str, Any]], seconds: int) -> List[List[Dict[str, Any]]]:
+    if seconds <= 0:
+        return [[action] for action in actions]
+    groups: List[Dict[str, Any]] = []
+    for action in actions:
+        stamp = _time_seconds(str(action.get("time") or ""))
+        key = (str(action.get("trigger") or ""), _split_path(str(action.get("path") or ""))[0])
+        if groups:
+            current = groups[-1]
+            if (current["key"] == key and stamp is not None and current["last"] is not None
+                    and abs(current["last"] - stamp) <= seconds
+                    and abs(current["first"] - stamp) <= MERGE_SPAN_LIMIT):
+                current["rows"].append(action)
+                current["last"] = stamp
+                continue
+        groups.append({"key": key, "rows": [action], "first": stamp, "last": stamp})
+    return [item["rows"] for item in groups]
+
+
+def _group_span(rows: List[Dict[str, Any]]) -> Tuple[Optional[int], Optional[int]]:
+    stamps = [s for s in (_time_seconds(str(r.get("time") or "")) for r in rows) if s is not None]
+    if not stamps:
+        return (None, None)
+    return (min(stamps), max(stamps))
+
+
+def _clamp_page(page: int, page_size: int, total: int) -> int:
+    if page_size <= 0:
+        return 1
+    max_page = max(1, (total + page_size - 1) // page_size)
+    return max(1, min(page, max_page))
+
+
+def _page_window(items: List[Any], page: int, page_size: int) -> List[Any]:
+    start = max(0, (page - 1) * page_size)
+    return items[start:start + page_size]
+
+
+def _int(value: Any, default: int = 0) -> int:
+    """把任意值转成整数；脏数据（None、文本、列表）回落默认值，不让详情页整体崩。"""
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def _safe_count(stats: Dict[str, Any], key: str) -> int:
+    return _int(stats.get(key), 0)
+
+
+def _counters_text(actions: List[Dict[str, Any]]) -> str:
+    """一组记录的计数合计：新增 N · 更新 N · 跳过 N · 失败 N · 元数据 N · 清理 N。"""
+    total: Dict[str, int] = {}
+    for action in actions:
+        for key, value in (action.get("counters") or {}).items():
+            total[key] = total.get(key, 0) + _int(value, 0)
+    parts = [f"新增 {total.get('links_created', 0)}"]
+    if total.get("links_updated"):
+        parts.append(f"更新 {total['links_updated']}")
+    parts.append(f"跳过 {total.get('links_skipped', 0)}")
+    parts.append(f"失败 {total.get('links_failed', 0) + total.get('metadata_failed', 0)}")
+    if total.get("metadata_copied"):
+        parts.append(f"元数据 {total['metadata_copied']}")
+    cleaned = (total.get("removed_links", 0) + total.get("removed_metadata", 0)
+               + total.get("removed_dirs", 0))
+    if cleaned:
+        parts.append(f"清理 {cleaned}")
+    return " · ".join(parts)
+
+
+# ---------------------------------------------------------------- 表格与分页
+# 宿主 PageRender 不保证支持原生 table 标签（现网全用 div 网格伪表格），因此表格一律用
+# display:grid 的行渲染；列模板由 cols 参数按表内联，保证降级时仍有列宽。
+
+def _trow(cells: List[Dict[str, Any]], cols: str, head: bool = False) -> Dict[str, Any]:
+    style = {"display": "grid", "grid-template-columns": cols, "gap": "8px",
+             "align-items": "start", "padding": "6px 14px",
+             "border-bottom": f"1px solid {LINE}"}
+    if head:
+        style.update({"background": SOFT_BG, "border-bottom": f"1px solid {BORDER}",
+                      "fontSize": "11.5px", "fontWeight": "600", "color": MUT})
+    return {"component": "div", "props": {"class": "cd2strm-tr" + (" th" if head else ""),
+                                          "style": style},
+            "content": cells}
+
+
+def _cell(node: Any, cls: str = "") -> Dict[str, Any]:
+    props: Dict[str, Any] = {}
+    if cls:
+        props["class"] = cls
+    return {"component": "div", "props": props,
+            "content": node if isinstance(node, list) else [node]}
+
+
+def _th(text: str) -> Dict[str, Any]:
+    return {"component": "div", "text": text}
+
+
+def _table(headers: List[str], rows: List[Dict[str, Any]], cols: str) -> Dict[str, Any]:
+    body = [_trow([_th(h) for h in headers], cols, head=True), *rows]
+    return {"component": "div", "props": {"class": "cd2strm-table"}, "content": body}
+
+
+def _path_td(path: str, sub: str = "") -> List[Dict[str, Any]]:
+    node = [{"component": "div", "props": {"class": "path", "title": path}, "text": path}]
+    if sub:
+        node.append({"component": "div", "props": {"class": "sub"}, "text": sub})
+    return node
+
+
+def _pager(plugin_id: str, api_token: str, key: str, page: int, page_size: int, total: int) -> Dict[str, Any]:
+    """消息范围控制条（GitHub 式 pgr）：每页组数 + 上一页/下一页。翻页单位＝合并后的组。"""
+    api = f"plugin/{plugin_id}/display?apikey={api_token}"
+    sizes: List[Dict[str, Any]] = []
+    for size in (5, 10, 20, 30, 50, 100):
+        sizes.append({
+            "component": "VBtn",
+            "props": {"class": f"cd2strm-pg{' on' if size == page_size else ''}", "variant": "plain",
+                      "aria-pressed": "true" if size == page_size else "false"},
+            "text": str(size),
+            "events": {"click": {"api": api, "method": "post", "params": {"index": key, "page_size": size}}},
+        })
+    max_page = max(1, (total + page_size - 1) // page_size) if page_size else 1
+
+    def nav(text: str, target: int) -> Dict[str, Any]:
+        return {"component": "VBtn", "props": {"class": "cd2strm-pg", "variant": "plain"}, "text": text,
+                "events": {"click": {"api": api, "method": "post",
+                           "params": {"index": key, "page": max(1, target)}}}}
+
+    return {"component": "div", "props": {"class": "cd2strm-pgr"}, "content": [
+        {"component": "span", "text": "每页"}, *sizes,
+        nav("‹", page - 1),
+        {"component": "span", "props": {"class": "txt-mut"}, "text": f"第 {page}/{max_page} 页 · 共 {total} 组"},
+        nav("›", page + 1),
+    ]}
+
+
+def _enable_row(plugin_id: str, api_token: str, scope: str, index: int, enabled: bool) -> Dict[str, Any]:
+    """详情页组头右侧的启用开关（点击写配置并整页重载）。"""
     return {
         "component": "div",
-        "props": {"class": "cd2strm-rbody"},
-        "content": [
-            _form_section(
-                "目录",
-                [
-                    _text(mirror_key(index, "name"), "备注名称", "例如：115 国产剧镜像"),
-                    _text(
-                        mirror_key(index, "path1"),
-                        "监听目录",
-                        "/mnt/cd2-mount/i52t/ptssd2/115/media/电视剧/国产剧",
-                        mono=True,
-                        tip="d-path1",
-                    ),
-                    _text(
-                        mirror_key(index, "path2"),
-                        "镜像目录",
-                        "/mnt/cd2-mount/115/media/电视剧/国产剧",
-                        mono=True,
-                        tip="d-path2",
-                    ),
-                    _text(
-                        mirror_key(index, "path3"),
-                        "回收站",
-                        "/mnt/cd2-mount/i52t/ptssd2/回收",
-                        mono=True,
-                        tip="d-path3",
-                    ),
-                    _text(
-                        mirror_key(index, "cd2_root"),
-                        "CD2 根目录",
-                        "/mnt/cd2-mount",
-                        mono=True,
-                        tip="d-cd2_root",
-                    ),
-                    _text(
-                        mirror_key(index, "media_exts"),
-                        "媒体后缀（strm 换算）",
-                        DEFAULT_LINK_EXTS,
-                        tip="d-media_exts",
-                    ),
-                ],
-            ),
-            _form_section(
-                "保护白名单",
-                [
-                    _textarea(
-                        mirror_key(index, "protect"),
-                        "保护条目",
-                        "文件夹名 / 无后缀文件名 / .后缀 / 文件名+后缀，例如：花絮 或 README 或 .jpg 或 poster.jpg",
-                        tip="d-protect",
-                    ),
-                ],
-            ),
-            _form_section(
-                "通知",
-                [
-                    _switch(mirror_key(index, "notify"), "完成后通知", "d-notify"),
-                ],
-            ),
-        ],
+        "props": {"class": "cd2strm-enable-head",
+                  "onClick": "(event) => { event.stopPropagation(); }"},
+        "content": [{
+            "component": "VSwitch",
+            "props": {"model-value": bool(enabled), "color": "success", "hide-details": True,
+                      "density": "compact", "aria-label": "启用本组"},
+            "events": {"change": {"api": f"plugin/{plugin_id}/toggle?apikey={api_token}",
+                                  "method": "post",
+                                  "params": {"scope": scope, "index": index, "enabled": not enabled}}},
+        }],
     }
 
 
-def _mirror_group_fold(
-    index: int, rule: MirrorRule, copy_target: Optional[int] = None
-) -> Dict[str, Any]:
-    """一个镜像组的可折叠区块（默认折叠）；copy_target 有值时在下方给出复制入口。"""
-    body: List[Dict[str, Any]] = [_mirror_body(index)]
-    if copy_target is not None:
-        body.append(_mirror_copy_row(index, copy_target))
-    return {
-        "component": "details",
-        "props": {"class": "cd2strm-rule-fold", "style": _accent_border(_group_accent(index), "1.5px", 0.6)},
-        "content": [_mirror_summary(index, rule), *body],
-    }
+def _btn(api: str, payload: Dict[str, Any], text: str, cls: str = "cd2strm-btn") -> Dict[str, Any]:
+    """详情页调用插件接口的按钮（VBtn，按方案A 描边样式）。"""
+    return {"component": "VBtn", "props": {"class": cls, "variant": "plain"}, "text": text,
+            "events": {"click": {"api": api, "method": "post", "params": payload}}}
+
+
+def _armed_btn(api: str, payload: Dict[str, Any], text: str, armed: bool, armed_text: str,
+               dan: bool = True) -> Dict[str, Any]:
+    base = "cd2strm-btn dan" if dan else "cd2strm-btn"
+    if armed:
+        return _btn(api, payload, armed_text, base + " armed")
+    return _btn(api, payload, text, base)
+
+
+def _progress_poller(plugin_id: str, api_token: str) -> Dict[str, Any]:
+    """扫描进行中时轮询 /refresh，只更新进度文字；扫描结束整页刷新一次。
+
+    三条硬约束（都在实机上踩过）：/refresh 只接受 POST，GET 会 405；
+    响应不是 success 时一律按失败处理，不能当成「扫描已结束」去 reload（会成死循环）；
+    进度容器是带 data-pkey 的 .cd2strm-progress，进度文字在它内部。
+    """
+    script = (
+        "(vnode) => {"
+        " if (window.__cd2strmPoll) { return; }"
+        " var fails = 0, pending = false, busy = false;"
+        " var setAll = (txt) => {"
+        " document.querySelectorAll('[data-pkey] .cd2strm-prog-t')"
+        ".forEach(el => { el.textContent = txt; }); };"
+        " window.__cd2strmPoll = window.setInterval(() => {"
+        " if (!document.querySelector('.cd2strm-page')) {"
+        " window.clearInterval(window.__cd2strmPoll); window.__cd2strmPoll = null; return; }"
+        " if (pending) { return; }"
+        " pending = true;"
+        " var ctl = new AbortController();"
+        " var killer = window.setTimeout(() => ctl.abort(), 8000);"
+        f" fetch('/api/v1/plugin/{plugin_id}/refresh?apikey={api_token}',"
+        " { method: 'POST', headers: { 'Content-Type': 'application/json' },"
+        " body: '{}', signal: ctl.signal })"
+        ".then(r => r.ok ? r.json() : Promise.reject(new Error('http')))"
+        ".then(j => {"
+        " if (!j || j.success !== true) { return Promise.reject(new Error('payload')); }"
+        " fails = 0;"
+        " var d = j.data || {}, prog = d.progress || {};"
+        " if (d.scanning) { busy = true; }"
+        " document.querySelectorAll('[data-pkey]').forEach(el => {"
+        " var t = el.querySelector('.cd2strm-prog-t');"
+        " if (!t) { return; }"
+        " var p = prog[el.getAttribute('data-pkey')];"
+        " t.textContent = p"
+        " ? ('扫描中 · 已处理 ' + (p.scanned || 0) + ' 个 · 用时 ' + (p.elapsed || 0)"
+        " + 's · 阶段 ' + (p.stage || '准备'))"
+        " : (d.scanning ? '扫描中 · 等待服务端回报进度' : '扫描已结束，正在刷新…'); });"
+        " if (d.scanning) { return; }"
+        " window.clearInterval(window.__cd2strmPoll); window.__cd2strmPoll = null;"
+        " if (busy) { window.location.reload(); }"
+        " }).catch(() => {"
+        " fails += 1;"
+        " var dead = fails >= 12;"
+        " if (dead) {"
+        " window.clearInterval(window.__cd2strmPoll); window.__cd2strmPoll = null;"
+        " document.querySelectorAll('.cd2strm-prog i').forEach(el => {"
+        " el.style.animation = 'none'; el.style.opacity = '.35'; }); }"
+        " setAll(dead ? '进度获取失败（已停止重试），刷新页面重试'"
+        " : '进度获取失败，正在重试…');"
+        " }).finally(() => { window.clearTimeout(killer); pending = false; });"
+        " }, 5000); }"
+    )
+    return {"component": "span", "props": {"class": "cd2strm-autorefresh", "onVnodeMounted": script}}
+
+
+def _top_bar(plugin_id: str, api_token: str, view: str) -> Dict[str, Any]:
+    """顶部：下划线页签（STRM 同步 / 媒体整理 / 镜像移动）。品牌文本按用户要求已去掉。"""
+    api = f"plugin/{plugin_id}/view?apikey={api_token}"
+
+    def tab(title: str, target: str) -> Dict[str, Any]:
+        return {"component": "VBtn",
+                "props": {"class": "cd2strm-tab" + (" on" if target == view else ""),
+                          "variant": "plain", "aria-pressed": "true" if target == view else "false"},
+                "text": title,
+                "events": {"click": {"api": api, "method": "post", "params": {"view": target}}}}
+
+    return {"component": "div", "props": {"class": "cd2strm-top"}, "content": [
+        {"component": "div", "props": {"class": "cd2strm-tabs"},
+         "content": [tab("STRM 同步", "sync"), tab("媒体整理", "organize"), tab("镜像移动", "mirror")]},
+    ]}
+
+
+def _subbar(title: str, badges: List[Dict[str, Any]], meta: str,
+            buttons: List[Dict[str, Any]]) -> Dict[str, Any]:
+    content: List[Dict[str, Any]] = [{"component": "h1", "text": title}]
+    content.extend(badges)
+    if meta:
+        content.append({"component": "span", "props": {"class": "cd2strm-meta"}, "text": meta})
+    content.append(_sp())
+    content.extend(buttons)
+    return {"component": "div", "props": {"class": "cd2strm-subbar"}, "content": content}
+
+
+def _page_menu(plugin_id: str, api_token: str, view: str, status: Dict[str, Any],
+               armed_keys: List[str], meta: str, badges: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """顶栏 + 子标题栏（含刷新 / 清除计数 / 清空通知与记录 / 清空日志）。"""
+    buttons = [
+        _btn(f"plugin/{plugin_id}/refresh?apikey={api_token}", {}, "刷新", "cd2strm-btn"),
+        _armed_btn(f"plugin/{plugin_id}/clear-count?apikey={api_token}", {"scope": view},
+                   "清除计数", f"clear-count:{view}" in armed_keys, "再次点击确认清除", dan=False),
+        _armed_btn(f"plugin/{plugin_id}/clear-notify?apikey={api_token}",
+                   {"scope": "all", "target": "all"}, "清空通知与记录",
+                   "clear-notify:all:all" in armed_keys, "再次点击确认清空"),
+        _armed_btn(f"plugin/{plugin_id}/clear-log?apikey={api_token}", {}, "清空日志",
+                   "clear-log" in armed_keys, "再次点击确认清空"),
+    ]
+    return [_top_bar(plugin_id, api_token, view), _subbar(
+        {"sync": "STRM 同步", "organize": "媒体整理", "mirror": "镜像移动"}[view],
+        badges, meta, buttons)]
+
+
+def _connection_box(status: Dict[str, Any], globals: Dict[str, Any]) -> Dict[str, Any]:
+    """连接与订阅面板：每个 CloudDrive 地址一行 + 通知设置一行。"""
+    cols = "130px 260px 1fr"
+    rows: List[Dict[str, Any]] = []
+    for index, item in enumerate(status.get("connections") or []):
+        ok = bool(item.get("connected"))
+        rows.append(_trow([
+            _cell(_lbl(str(item.get("label") or f"CloudDrive{index + 1}"), "ok" if ok else "bad")),
+            _cell({"component": "span", "props": {"class": "path"},
+                   "text": str(item.get("host") or "—")}),
+            _cell({"component": "span", "props": {"class": "sub"},
+                   "text": f"已启用 · {'推送订阅中' if ok else '未连接'} · 消息 {int(item.get('message_count') or 0)}"}),
+        ], cols))
+    if not rows:
+        rows.append(_trow([_cell({"component": "span", "props": {"class": "sub"},
+                                  "text": "未配置地址" if status.get("enabled") else "插件未启用"})],
+                          cols))
+    notify_bits = [
+        f"发送通知 {'开' if globals.get('notify') else '关'}",
+        f"详情页只显示命中 {'开' if globals.get('notify_only_matched') else '关'}",
+        f"合并相邻 {'开' if globals.get('notify_merge') else '关'}（{globals.get('notify_merge_seconds', 30)} 秒）",
+        f"去抖 {globals.get('debounce_seconds', 5)} 秒",
+        f"记录合并 {globals.get('merge_seconds', 2)} 秒",
+    ]
+    rows.append(_trow([
+        _cell({"component": "span", "props": {"class": "sub"}, "text": "通知"}),
+        _cell({"component": "span", "props": {"class": "sub"}, "text": " · ".join(notify_bits)}, "txt-mut"),
+    ], "130px 1fr"))
+    sched = "开" if globals.get("global_schedule_enabled") else "关"
+    return {"component": "div", "props": {"class": "cd2strm-box"}, "content": [
+        {"component": "div", "props": {"class": "cd2strm-box-hd"}, "content": [
+            {"component": "b", "text": "连接与订阅"}, _sp(),
+            {"component": "span", "props": {"class": "r"},
+             "text": f"全局定时扫描：{sched} · 间隔 {globals.get('global_schedule_hours', 6)} 小时"}]},
+        {"component": "div", "props": {"class": "cd2strm-box-bd", "style": {"padding": "0"}},
+         "content": [_table(["地址", "接口", "状态"], rows, cols)]},
+    ]}
+
+
+# ---------------------------------------------------------------- KPI 与双流行
+
+def _kpi(label: str, value: Any, color: str = "") -> Dict[str, Any]:
+    b: Dict[str, Any] = {"component": "b", "text": f"{value:,}" if isinstance(value, int) else str(value)}
+    if color:
+        b["props"] = {"style": {"color": color}}
+    return {"component": "div", "props": {"class": "cd2strm-kpi"},
+            "content": [{"component": "span", "text": label}, b]}
+
+
+def _kpis(nodes: List[Dict[str, Any]], cols: str = "repeat(8,1fr)") -> Dict[str, Any]:
+    return {"component": "div", "props": {"class": "cd2strm-kpis",
+                                          "style": {"gridTemplateColumns": cols}}, "content": nodes}
+
+
+def _files_details(files: List[str], tone: str = "skip") -> Optional[Dict[str, Any]]:
+    if not files:
+        return None
+    shown = files[:8]
+    items = [{"component": "div", "props": {"class": "path", "title": f}, "text": f} for f in shown]
+    if len(files) > len(shown):
+        items.append({"component": "div", "props": {"class": "sub"},
+                      "text": f"其余 {len(files) - len(shown)} 项已省略"})
+    return {"component": "details", "props": {"class": "cd2strm-gwrap"}, "content": [
+        {"component": "summary", "props": {"class": "sub"}, "text": f"展开 {len(files)} 条生成明细 ▾"},
+        {"component": "div", "props": {"class": "cd2strm-gdet"}, "content": items},
+    ]}
+
+
+def _note_row(group: List[Dict[str, Any]], paired_acts: List[Dict[str, Any]]) -> Dict[str, Any]:
+    cols = "108px 72px 1fr 56px"
+    first = group[0]
+    times = [str(r.get("time") or "") for r in group]
+    rng = times[0]  # 合并组只显示最新时间戳，计数在「N 个文件」里体现，避免时间区间撑破列
+    if first.get("own_move"):
+        badge = _k("移入回收站", "warn")
+    else:
+        badge = _change_k(str(first.get("change_type") or ""))
+    if len(group) == 1:
+        path = str(first.get("path") or "")
+        new_path = str(first.get("new_path") or "")
+        if new_path and new_path != path:
+            path = f"{path} → {new_path}"
+        mid = _path_td(path, str(first.get("result") or ("等待处理" if not first.get("done") else "")))
+    else:
+        directory, _ = _split_path(str(first.get("path") or ""))
+        mid = [{"component": "div", "props": {"class": "path", "title": directory},
+                "text": "/".join([p for p in directory.split("/") if p][-2:]) or directory},
+               {"component": "div", "props": {"class": "sub"}, "text": f"{len(group)} 个文件"}]
+        mid.append(_files_details([str(r.get("path") or "") for r in group]))
+    if paired_acts:
+        mid.append({"component": "div", "props": {"class": "sub"}, "text": "→ 对应记录：" + _counters_text(paired_acts)})
+    if not first.get("done"):
+        status = {"component": "span", "props": {"class": "k warn"}, "text": "处理中"}
+    elif any("失败" in str(r.get("result") or "") for r in group):
+        status = {"component": "span", "props": {"class": "txt-bad"}, "text": "失败"}
+    elif all(str(r.get("result") or "").startswith("跳过") for r in group):
+        status = {"component": "span", "props": {"class": "txt-mut"}, "text": "跳过"}
+    else:
+        status = {"component": "span", "props": {"class": "txt-ok"}, "text": "成功"}
+    return _trow([_cell({"component": "span", "props": {"class": "tcell"}, "text": rng}),
+                  _cell(badge), _cell(mid), _cell(status)], cols)
+
+
+def _act_row(group: List[Dict[str, Any]]) -> Dict[str, Any]:
+    cols = "108px 72px 1fr 56px"
+    first = group[0]
+    times = [str(r.get("time") or "") for r in group]
+    rng = times[0]  # 合并组只显最新时间戳，「N 次」在明细里体现，避免时间区间撑破列
+    trig = str(first.get("trigger") or "event")
+    badge = _k({"event": "事件", "manual": "手动", "schedule": "定时"}.get(trig, trig),
+               "evt" if trig == "event" else "man")
+    files = [f for r in group for f in (r.get("files") or [])]
+    # 统一用紧凑计数文案作主行（不再用引擎 verbose summary），副行给「N 次 · 历时」或组名
+    sub_bits: List[str] = []
+    if len(group) > 1:
+        first_s, last_s = _group_span(group)
+        sub_bits.append(f"{len(group)} 次 · 历时 {abs((first_s or 0) - (last_s or 0))}s")
+    rule_name = str(first.get("rule") or "").strip()
+    if rule_name:
+        sub_bits.append(rule_name)
+    mid = [{"component": "div", "props": {"class": "path"}, "text": _counters_text(group)}]
+    if sub_bits:
+        mid.append({"component": "div", "props": {"class": "sub"}, "text": " · ".join(sub_bits)})
+    mid.append(_files_details(files))
+    bad = bool(first.get("error")) or any(int((r.get("counters") or {}).get("links_failed") or 0) for r in group)
+    status = {"component": "span", "props": {"class": "txt-bad" if bad else "txt-ok"},
+              "text": "出错" if bad else "完成"}
+    return _trow([_cell({"component": "span", "props": {"class": "tcell"}, "text": rng}),
+                  _cell(badge), _cell(mid), _cell(status)], cols)
+
+
+def _pair_notes_actions(note_groups, act_groups):
+    """通知组 ↔ 记录组按「同目录 + 时间相邻」配对，返回 {note_index: [act,...]}。"""
+    pairs: Dict[int, List[Dict[str, Any]]] = {}
+    for ni, notes in enumerate(note_groups):
+        directory = _split_path(str(notes[0].get("new_path") or notes[0].get("path") or ""))[0]
+        nf, nl = _group_span(notes)
+        if not directory or None in (nf, nl):
+            continue
+        for acts in act_groups:
+            if _split_path(str(acts[0].get("path") or ""))[0] != directory:
+                continue
+            af, al = _group_span(acts)
+            if None in (af, al):
+                continue
+            if nf - PAIR_SLACK <= al and af - PAIR_SLACK <= nl:
+                pairs.setdefault(ni, []).extend(acts)
+    return pairs
+
+
+def _table_section(title: str, right: str, table: Dict[str, Any], plugin_id: str = "",
+                   api_token: str = "") -> Dict[str, Any]:
+    head: List[Dict[str, Any]] = [{"component": "b", "text": title}]
+    if right:
+        head.append(_sp())
+        head.append({"component": "span", "props": {"class": "r"}, "text": right})
+    return {"component": "div", "props": {"class": "cd2strm-box"}, "content": [
+        {"component": "div", "props": {"class": "cd2strm-box-hd"}, "content": head},
+        {"component": "div", "props": {"class": "cd2strm-box-bd", "style": {"padding": "0"}},
+         "content": [table]},
+    ]}
+
+
+# ---------------------------------------------------------------- STRM 同步目录组折叠
+
+def _sync_fold(plugin_id: str, api_token: str, index: int, rule: SyncRule, stats: Dict[str, Any],
+               events: List[Dict[str, Any]], actions: List[Dict[str, Any]], page: int, page_size: int,
+               progress: Optional[Dict[str, Any]], merge_seconds: int,
+               armed_keys: List[str]) -> Dict[str, Any]:
+    key = str(index)
+    precise = (rule.process_mode or "precise") == "precise"
+    failures = _safe_count(stats, "links_failed") + _safe_count(stats, "metadata_failed")
+    cleaned = (_safe_count(stats, "removed_links") + _safe_count(stats, "removed_metadata")
+               + _safe_count(stats, "removed_dirs"))
+    kpis = _kpis([
+        _kpi("扫描媒体", _safe_count(stats, "scanned_files"), "#1677ff"),
+        _kpi("新增", _safe_count(stats, "links_created"), "#389e0d"),
+        _kpi("更新", _safe_count(stats, "links_updated")),
+        _kpi("跳过", _safe_count(stats, "links_skipped")),
+        _kpi("失败", failures, "#cf222e" if failures else "#1a7f37"),
+        _kpi("元数据复制", _safe_count(stats, "metadata_copied")),
+        _kpi("元数据跳过", _safe_count(stats, "metadata_skipped")),
+        _kpi("清理", cleaned),
+    ])
+    extra: List[Dict[str, Any]] = []
+    if failures:
+        extra.append(_k(f"失败 {failures}", "del"))
+    if has_nested_target(rule):
+        extra.append({"component": "span", "props": {"class": "k del"}, "text": "目的目录在源目录内"})
+    body: List[Dict[str, Any]] = [kpis]
+    inner: List[Dict[str, Any]] = []
+    # 「精确 · 本组定时 · 上次处理」按用户要求去掉，仅扫描时保留一个「扫描中」药丸
+    if progress:
+        inner.append({"component": "div", "props": {"class": "cd2strm-frow",
+                                                    "style": {"marginBottom": "8px"}},
+                      "content": [_lbl("扫描中", "warn")]})
+    inner.append({"component": "div", "props": {"class": "cd2strm-frow", "style": {"marginBottom": "10px"}},
+                  "content": [
+                      {"component": "span", "props": {"class": "mono txt-mut"}, "text": f"源 {rule.media_dir or '未设置'}"},
+                      {"component": "span", "props": {"class": "txt-mut"}, "text": "→"},
+                      {"component": "span", "props": {"class": "mono txt-mut"}, "text": f"目的 {rule.local_dir or '未设置'}"},
+                  ]})
+    if progress:
+        inner.append({"component": "div", "props": {"class": "cd2strm-progress", "data-pkey": key,
+                                                    "style": {"marginBottom": "10px"}}, "content": [
+            _progress_poller(plugin_id, api_token),
+            {"component": "div", "props": {"class": "cd2strm-prog"},
+             "content": [{"component": "i"}]},
+            {"component": "div", "props": {"class": "cd2strm-prog-t", "style": {"fontSize": "11.5px",
+                                                                                "color": MUT, "marginTop": "4px"}},
+             "text": (f"扫描中 · 已处理 {progress.get('scanned', 0)} 个 · 用时 {progress.get('elapsed', 0)}s"
+                      f" · 阶段 {progress.get('stage') or '准备'}")},
+        ]})
+    if stats.get("error"):
+        inner.append({"component": "div", "props": {"class": "cd2strm-btn",
+                                                    "style": {"width": "100%", "color": BAD, "borderColor": "#ffccc7",
+                                                              "background": "#fff1f0", "cursor": "default"}},
+                      "text": f"最近错误：{stats['error']}"})
+    btns: List[Dict[str, Any]] = []
+    if progress:
+        btns.append(_btn(f"plugin/{plugin_id}/stop?apikey={api_token}", {"index": index}, "停止扫描"))
+    btns.append(_armed_btn(f"plugin/{plugin_id}/scan?apikey={api_token}", {"index": index},
+                           "立即扫描", f"scan:{index}" in armed_keys, "再次点击确认扫描", dan=False))
+    btns.append(_armed_btn(f"plugin/{plugin_id}/clear?apikey={api_token}", {"index": index},
+                           "清空数值", f"clear-num:{index}" in armed_keys, "再次点击确认清空", dan=False))
+    btns.append(_sp())
+    btns.append(_armed_btn(f"plugin/{plugin_id}/rule?apikey={api_token}",
+                           {"index": index, "operation": "delete"}, "删除这一组",
+                           f"rule-del:{index}" in armed_keys, "再次点击确认删除"))
+    inner.append({"component": "div", "props": {"class": "cd2strm-frow"}, "content": btns})
+    body.append({"component": "div", "props": {"class": "cd2strm-box-bd"}, "content": inner})
+    # 双流（方案3）：操作记录 + CD2 通知，各自一张表
+    note_groups = _merge_events(events, merge_seconds)
+    act_groups = _merge_actions(actions, merge_seconds)
+    pairs = _pair_notes_actions(note_groups, act_groups)
+    total = max(len(note_groups), len(act_groups))
+    page = _clamp_page(page, page_size, total)
+    start = max(0, (page - 1) * page_size)
+    act_win = _page_window(act_groups, page, page_size)
+    note_win = _page_window(note_groups, page, page_size)
+    act_rows = [_act_row(g) for g in act_win] or [_empty_row(4, "还没有操作记录：点「立即扫描」，或等 CD2 推送变更")]
+    note_rows = [_note_row(g, pairs.get(start + off, [])) for off, g in enumerate(note_win)]
+    if not note_rows:
+        note_rows = [_empty_row(4, "暂无 CD2 通知：等云盘变更后再看，或点「刷新」重试")]
+    body.append({"component": "div", "props": {"class": "cd2strm-box-bd", "style": {"padding": "0"}},
+                 "content": [
+                     _section_label("操作记录", f"共 {sum(len(g) for g in act_groups)} 条"),
+                     _table(["时间", "触发", "处理 / 生成", "状态"], act_rows, "108px 72px 1fr 56px"),
+                     _section_label("CD2 通知", f"共 {sum(len(g) for g in note_groups)} 条"),
+                     _table(["时间", "类型", "路径 / 处理", "状态"], note_rows, "108px 72px 1fr 56px"),
+                     _pager(plugin_id, api_token, key, page, page_size, total),
+                 ]})
+    return _fold_box(rule.display_name(index), extra, body, opened=True, idx=index + 1,
+                     head_switch=_enable_row(plugin_id, api_token, "sync", index, rule.enabled))
+
+
+def _section_label(title: str, right: str = "") -> Dict[str, Any]:
+    content = [{"component": "b", "text": title}]
+    if right:
+        content.append(_sp())
+        content.append({"component": "span", "props": {"class": "r"}, "text": right})
+    return {"component": "div", "props": {"class": "cd2strm-box-hd",
+                                          "style": {"borderTop": f"1px solid {BOX_BORDER}"}},
+            "content": content}
+
+
+def _empty_row(span: int, text: str = "暂无记录") -> Dict[str, Any]:
+    del span
+    return {"component": "div", "props": {"class": "cd2strm-empty"}, "text": text}
+
+
+def _no_group_box(title: str, hint: str) -> Dict[str, Any]:
+    """视图里一个组都没有时的兜底卡：说清下一步去哪儿配。"""
+    return {"component": "div", "props": {"class": "cd2strm-box"}, "content": [
+        {"component": "div", "props": {"class": "cd2strm-box-hd"},
+         "content": [{"component": "b", "text": title}]},
+        {"component": "div", "props": {"class": "cd2strm-empty cd2strm-empty--act"}, "text": hint},
+    ]}
+
+
+# ---------------------------------------------------------------- 媒体整理 / 镜像移动视图
+
+def _organize_fold(plugin_id: str, api_token: str, index: int, rule: OrganizeRule, stats: Dict[str, Any],
+                   records: List[Dict[str, Any]], hit_events: List[Dict[str, Any]], merge_seconds: int,
+                   armed_keys: List[str]) -> Dict[str, Any]:
+    cols = "96px 64px 1fr 200px"
+    rows: List[Dict[str, Any]] = []
+    for item in records:
+        result = str(item.get("result") or "")
+        rtext = {"success": "成功", "skipped": "跳过"}.get(result, "失败")
+        rcls = "txt-ok" if result == "success" else ("txt-mut" if result == "skipped" else "txt-bad")
+        rows.append(_trow([
+            _cell({"component": "span", "props": {"class": "tcell"},
+                   "text": str(item.get("time") or "").strip() or "—"}),
+            _cell(_k({"event": "事件", "manual": "手动"}.get(str(item.get("trigger")), "手动"),
+                     "evt" if item.get("trigger") == "event" else "man")),
+            _cell(_path_td(str(item.get("file") or ""), str(item.get("message") or ""))),
+            _cell({"component": "span", "props": {"class": rcls}, "text": rtext}),
+        ], cols))
+    if not rows:
+        rows = [_empty_row(4)]
+    body: List[Dict[str, Any]] = [{"component": "div", "props": {"class": "cd2strm-box-bd"}, "content": [
+        {"component": "div", "props": {"class": "cd2strm-frow", "style": {"marginBottom": "8px"}}, "content": [
+            {"component": "span", "props": {"class": "mono txt-mut"}, "text": f"源 {rule.src.strip() or '未配置'}"},
+            {"component": "span", "props": {"class": "txt-mut"}, "text": "→"},
+            {"component": "span", "props": {"class": "mono txt-mut"}, "text": f"目标 {rule.dst.strip() or '未配置'}"},
+            {"component": "span", "props": {"class": "meta"}, "text": f"上次 {stats.get('time') or '—'}"},
+        ]},
+        {"component": "div", "props": {"class": "cd2strm-frow"}, "content": [
+            _btn(f"plugin/{plugin_id}/organize-scan?apikey={api_token}", {"index": index}, "立即整理", "cd2strm-btn pri"),
+            _sp(),
+            _armed_btn(f"plugin/{plugin_id}/organize?apikey={api_token}",
+                       {"operation": "delete", "index": index}, "删除这一组",
+                       f"organize-del:{index}" in armed_keys, "再次点击确认删除"),
+        ]},
+    ]}]
+    body.append({"component": "div", "props": {"class": "cd2strm-box-bd", "style": {"padding": "0"}},
+                 "content": [_table(["时间", "触发", "文件 / 结果", "状态"], rows, cols)]})
+    return _fold_box(rule.display_name(index), [], body, opened=True, idx=index + 1,
+                     head_switch=_enable_row(plugin_id, api_token, "organize", index, rule.enabled))
+
+
+def _mirror_fold(plugin_id: str, api_token: str, index: int, rule: MirrorRule, stats: Dict[str, Any],
+                 records: List[Dict[str, Any]], armed_keys: List[str]) -> Dict[str, Any]:
+    cols = "96px 110px 1fr 1fr"
+    rows: List[Dict[str, Any]] = []
+    for item in records:
+        result = str(item.get("result") or "")
+        if result == "success":
+            badge, rcls = _k("移入回收站", "warn"), "txt-ok"
+        elif result == "failed":
+            badge, rcls = _k("失败", "del"), "txt-bad"
+        else:
+            badge, rcls = _k("跳过", "grey"), "txt-mut"
+        rows.append(_trow([
+            _cell({"component": "span", "props": {"class": "tcell"}, "text": str(item.get("time") or "")}),
+            _cell(badge),
+            _cell({"component": "span", "props": {"class": "path", "title": str(item.get("path") or "")},
+                   "text": str(item.get("path") or "")}),
+            _cell({"component": "span", "props": {"class": "path", "title": str(item.get("target") or "")},
+                   "text": str(item.get("target") or "—")}),
+        ], cols))
+    if not rows:
+        rows = [_empty_row(4)]
+    body: List[Dict[str, Any]] = [{"component": "div", "props": {"class": "cd2strm-box-bd"}, "content": [
+        {"component": "div", "props": {"class": "cd2strm-frow", "style": {"marginBottom": "8px"}}, "content": [
+            {"component": "span", "props": {"class": "mono txt-mut"},
+             "text": f"监听 {rule.path1.strip() or '未配置'} · 镜像 {rule.path2.strip() or '未配置'} · 回收站 {rule.path3.strip() or '未配置'}"},
+        ]},
+        {"component": "div", "props": {"class": "cd2strm-frow"}, "content": [
+            _sp(),
+            _armed_btn(f"plugin/{plugin_id}/mirror?apikey={api_token}",
+                       {"index": index, "operation": "delete"}, "删除这一组",
+                       f"mirror-del:{index}" in armed_keys, "再次点击确认删除"),
+        ]},
+    ]}]
+    body.append({"component": "div", "props": {"class": "cd2strm-box-bd", "style": {"padding": "0"}},
+                 "content": [_table(["时间", "变更", "路径", "新路径"], rows, cols)]})
+    return _fold_box(rule.display_name(index), [], body, opened=True, idx=index + 1,
+                     head_switch=_enable_row(plugin_id, api_token, "mirror", index, rule.enabled))
+
+
+def _unmatched_box(plugin_id: str, api_token: str, others: List[Dict[str, Any]], page: int,
+                   page_size: int, ignored_count: int, excluded_count: int) -> Dict[str, Any]:
+    cols = "96px 72px 1fr 200px"
+    total = len(others)
+    page = _clamp_page(page, page_size, total)
+    window = _page_window(others, page, page_size)
+    reason_map = {"whitelist_miss": "后缀未匹配", "internal": "插件自身生成（回声）", "rule_miss": "未命中任何源目录"}
+    rows: List[Dict[str, Any]] = []
+    for item in window:
+        category = str(item.get("category") or ("internal" if item.get("internal") else "rule_miss"))
+        rows.append(_trow([
+            _cell({"component": "span", "props": {"class": "tcell"}, "text": str(item.get("time") or "")}),
+            _cell(_change_k(str(item.get("change_type") or ""))),
+            _cell({"component": "span", "props": {"class": "path", "title": str(item.get("path") or "")},
+                   "text": str(item.get("path") or "")}),
+            _cell({"component": "span", "props": {"class": "sub"},
+                   "text": str(item.get("reason") or reason_map.get(category, category))}),
+        ], cols))
+    if not rows:
+        rows = [_empty_row(4)]
+    right_bits = ["不属于任何目录组的变更"]
+    if ignored_count:
+        right_bits.append(f"累计 {ignored_count} 条")
+    if excluded_count:
+        right_bits.append(f"排除目录 {excluded_count} 条")
+    return {"component": "div", "props": {"class": "cd2strm-box"}, "content": [
+        {"component": "div", "props": {"class": "cd2strm-box-hd"}, "content": [
+            {"component": "b", "text": "未匹配通知"}, _sp(),
+            {"component": "span", "props": {"class": "r"}, "text": " · ".join(right_bits)}]},
+        {"component": "div", "props": {"class": "cd2strm-box-bd", "style": {"padding": "0"}},
+         "content": [_table(["时间", "类型", "路径", "原因"], rows, cols),
+                     _pager(plugin_id, api_token, "other", page, page_size, total)]},
+    ]}
 
 
 def build_page(
@@ -2019,2220 +1762,132 @@ def build_page(
     mirror_rules: Optional[List[MirrorRule]] = None,
     mirror_status: Optional[Dict[str, Any]] = None,
     mirror_records: Optional[List[Dict[str, Any]]] = None,
+    armed_keys: Optional[List[str]] = None,
+    globals: Optional[Dict[str, Any]] = None,
 ) -> List[Dict[str, Any]]:
-    """构建插件详情页。
-
-    顶部是视图菜单（STRM 同步 / 媒体整理 / 镜像移动），各视图渲染自己的状态与分组，
-    数据互不影响；切换通过插件接口写入当前视图后整页重载。
-    """
-    # 三个视图共用：每页条数（合并后按组翻页）与合并窗口（display 由 get_page 写入）
-    page_size = max(5, int(display.get("page_size") or 5))
-    merge_seconds = max(0, int(display.get("merge_seconds") or 0))
+    """构建插件详情页（方案A GitHub 式）。globals 由 get_page 传入全局配置。"""
+    globals = globals or {}
+    page_size = max(5, min(_int(display.get("page_size"), 5) or 5, 100))
+    merge_seconds = max(0, min(_int(display.get("merge_seconds"), 0), 3600))
     organize_rules = organize_rules or []
     organize_records = organize_records or []
     mirror_rules = mirror_rules or []
     mirror_records = mirror_records or []
-    if view == "mirror":
-        mirror_page: List[Dict[str, Any]] = [
-            _page_menu(plugin_id, api_token, "mirror"),
-            _mirror_status_line(mirror_status or {}, len(mirror_rules)),
-        ]
-        for index, rule in enumerate(mirror_rules):
-            mirror_page.append(
-                _mirror_group_card(
-                    plugin_id,
-                    api_token,
-                    index,
-                    rule,
-                    (mirror_status or {}).get("stats", {}).get(str(index), {}),
-                    mirror_records,
-                    [
-                        item
-                        for item in ((mirror_status or {}).get("events") or [])
-                        if item.get("rule_index") == index
-                    ],
-
-                    merge_seconds,
-                )
-            )
-        mirror_page.append(_style_block())
-        mirror_page.append(_mirror_ignored_card((mirror_status or {}).get("ignored") or []))
-        return [{"component": "div", "props": {"class": "cd2strm-page"}, "content": mirror_page}]
-    if view == "organize":
-        page: List[Dict[str, Any]] = [
-            _page_menu(plugin_id, api_token, "organize"),
-            _organize_status_line(organize_status or {}, len(organize_rules)),
-        ]
-        for index, rule in enumerate(organize_rules):
-            page.append(
-                _organize_group_card(
-                    plugin_id,
-                    api_token,
-                    index,
-                    rule,
-                    (organize_status or {}).get("stats", {}).get(str(index), {}),
-                    organize_records,
-                    [
-                        item
-                        for item in ((organize_status or {}).get("events") or [])
-                        if item.get("rule_index") == index
-                    ],
-
-                    merge_seconds,
-                )
-            )
-        page.append(_organize_ignored_card((organize_status or {}).get("ignored") or []))
-        page.append(_style_block())
-        return [{"component": "div", "props": {"class": "cd2strm-page"}, "content": page}]
-    pages = display.get("pages") or {}
+    armed_keys = armed_keys or []
     progress = progress or {}
-    # 左栏：各目录组的活动流（通知 + 操作记录）；右栏：常驻的运行状态与目录组导览
-    blocks: List[Dict[str, Any]] = []
+    raw_pages = display.get("pages")
+    pages = raw_pages if isinstance(raw_pages, dict) else {}
+
+    if view == "organize":
+        os_ = organize_status or {}
+        badges = [_lbl("已启用" if os_.get("organize_enabled") else "未启用",
+                       "ok" if os_.get("organize_enabled") else "off"),
+                  _lbl("完成后通知 开" if os_.get("notify") else "完成后通知 关",
+                       "ok" if os_.get("notify") else "off")]
+        meta = f"收到通知 {os_.get('accepted', 0)} · 整理记录 {os_.get('record_count', 0)} 条"
+        blocks = _page_menu(plugin_id, api_token, "organize", status, armed_keys, meta, badges)
+        failed = sum(_safe_count(s, "failed") for s in (os_.get("stats") or {}).values())
+        blocks.append(_table_status_box("整理状态", [
+            _kpi("收到通知", os_.get("accepted", 0)),
+            _kpi("待整理", os_.get("pending", 0)),
+            _kpi("正在整理", os_.get("running", 0)),
+            _kpi("整理记录", os_.get("record_count", 0)),
+            _kpi("失败", failed, "#cf222e" if failed else "#1a7f37"),
+        ], "整理链 MoviePilot TransferChain · 通知来源与 STRM 同步共用", cols=5))
+        for index, rule in enumerate(organize_rules):
+            blocks.append(_organize_fold(
+                plugin_id, api_token, index, rule,
+                (os_.get("stats") or {}).get(str(index), {}),
+                [r for r in organize_records if r.get("rule_index") == index],
+                [e for e in (os_.get("events") or []) if e.get("rule_index") == index],
+                merge_seconds, armed_keys))
+        if not organize_rules:
+            blocks.append(_no_group_box(
+                "整理组",
+                "还没有整理组：在插件「配置」→「配置 · 整理」里新建，"
+                "源目录填 CD2 通知落地的目录，目标目录要和 MoviePilot「目录配置」的 library_path 一致",
+            ))
+        blocks.append(_unmatched_ignored_box(os_.get("ignored") or [], "未匹配的整理通知"))
+        blocks.append(_style_block())
+        return [{"component": "div", "props": {"class": "cd2strm-page"}, "content": blocks}]
+
+    if view == "mirror":
+        ms = mirror_status or {}
+        dry = bool(ms.get("dry_run", True))
+        badges = [_lbl("已启用" if ms.get("enabled") else "已停用", "ok" if ms.get("enabled") else "off"),
+                  _lbl("预演模式（不移动文件）" if dry else "正式执行（会移动文件）", "warn" if dry else "bad")]
+        meta = f"受理通知 {ms.get('accepted', 0)} · 移动 {ms.get('moved_files', 0) + ms.get('moved_dirs', 0)} 项"
+        blocks = _page_menu(plugin_id, api_token, "mirror", status, armed_keys, meta, badges)
+        blocks.append(_table_status_box("镜像状态", [
+            _kpi("受理通知", ms.get("accepted", 0)),
+            _kpi("移动文件", ms.get("moved_files", 0), "#389e0d"),
+            _kpi("移动目录", ms.get("moved_dirs", 0)),
+            _kpi("保护跳过", ms.get("protected", 0)),
+            _kpi("失败", ms.get("failed", 0), "#cf222e" if ms.get("failed") else "#1a7f37"),
+            _kpi("通知", "开" if ms.get("notify") else "关"),
+        ], "监听目录里删除什么，就把镜像目录里对应的对象移到回收站", cols=6))
+        for index, rule in enumerate(mirror_rules):
+            blocks.append(_mirror_fold(
+                plugin_id, api_token, index, rule,
+                (ms.get("stats") or {}).get(str(index), {}),
+                [r for r in mirror_records if r.get("rule_index") == index], armed_keys))
+        if not mirror_rules:
+            blocks.append(_no_group_box(
+                "镜像组",
+                "还没有镜像组：在插件「配置」→「配置 · 镜像」里新建，"
+                "监听目录填 strm 侧目录，镜像目录填云盘媒体目录，回收站填要移入的目录",
+            ))
+        blocks.append(_unmatched_ignored_box(ms.get("ignored") or [], "未匹配的镜像通知"))
+        blocks.append(_style_block())
+        return [{"component": "div", "props": {"class": "cd2strm-page"}, "content": blocks}]
+
+    # ---- STRM 同步视图 ----
+    badges = [_lbl("运行中" if status.get("enabled") else "已停用", "ok" if status.get("enabled") else "off")]
+    if status.get("connected"):
+        badges.append(_lbl("已连接", "ok"))
+    meta = f"上次处理 {status.get('last_message_at') or '—'}"
+    blocks = _page_menu(plugin_id, api_token, "sync", status, armed_keys, meta, badges)
+    blocks.append(_connection_box(status, globals))
     for index, rule in enumerate(rules):
         key = str(index)
-        rule_name = rule.display_name(index)
-        group_events = [item for item in events if item.get("rule_index") == index]
-        group_actions = [
-            item
-            for item in actions
-            if item.get("rule_index") == index
-            or (item.get("rule_index") is None and item.get("rule") == rule_name)
-        ]
-        blocks.append(
-            _rule_group_card(
-                plugin_id,
-                api_token,
-                index,
-                rule,
-                rule_stats.get(key, {}),
-                group_events,
-                group_actions,
-                int(pages.get(key) or 1),
-                page_size,
-                progress.get(key),
-                merge_seconds,
-            )
-        )
+        blocks.append(_sync_fold(
+            plugin_id, api_token, index, rule, rule_stats.get(key, {}),
+            [e for e in events if e.get("rule_index") == index],
+            [a for a in actions if a.get("rule_index") == index],
+            _int(pages.get(key), 1) or 1, page_size, progress.get(key), merge_seconds, armed_keys))
     if others:
-        blocks.append(
-            _unmatched_card(
-                plugin_id,
-                api_token,
-                others,
-                int(pages.get("other") or 1),
-                page_size,
-                ignored_count,
-                excluded_count,
-            )
-        )
-    page: List[Dict[str, Any]] = [
-        _page_menu(plugin_id, api_token, "sync"),
-        _connection_line(status),
-        {"component": "div", "props": {"class": "cd2strm-main"}, "content": blocks},
-    ]
-    # 整页包在前缀容器内，并注入受控样式
-    page.append(_style_block())
-    return [{"component": "div", "props": {"class": "cd2strm-page"}, "content": page}]
+        blocks.append(_unmatched_box(plugin_id, api_token, others, _int(pages.get("other"), 1) or 1,
+                                     page_size, ignored_count, excluded_count))
+    blocks.append(_style_block())
+    return [{"component": "div", "props": {"class": "cd2strm-page"}, "content": blocks}]
 
 
-def _button(
-    api: str,
-    payload: Dict[str, Any],
-    text: str,
-    icon: str,
-    color: str,
-    css: str = "",
-    variant: str = "",
-) -> Dict[str, Any]:
-    """构造一个会调用插件接口的按钮（variant 缺省时按颜色推断）。"""
-    props: Dict[str, Any] = {
-        "color": color,
-        "variant": variant or ("flat" if color == "primary" else "tonal"),
-        "size": "small",
-        "prepend-icon": icon,
-    }
-    if css:
-        props["class"] = css
-    return {
-        "component": "VBtn",
-        "props": props,
-        "text": text,
-        "events": {"click": {"api": api, "method": "post", "params": payload}},
-    }
+def _table_status_box(title: str, kpi_nodes: List[Dict[str, Any]], right: str, cols: int) -> Dict[str, Any]:
+    return {"component": "div", "props": {"class": "cd2strm-box"}, "content": [
+        {"component": "div", "props": {"class": "cd2strm-box-hd"}, "content": [
+            {"component": "b", "text": title}, _sp(),
+            {"component": "span", "props": {"class": "r"}, "text": right}]},
+        _kpis(kpi_nodes, f"repeat({cols},1fr)"),
+    ]}
 
 
-def _page_menu(plugin_id: str, api_token: str, view: str) -> Dict[str, Any]:
-    """详情页顶部固定区：视图菜单 + 「消息与日志」区（三个视图完全一致）。
-
-    视图按钮点击后插件记录当前视图、页面自动重载。「消息与日志」区放全页共用的文字按钮
-    （刷新 / 清除计数 / 清空通知与记录 / 清空日志），不再使用图标 + 悬停说明。
-    其中「清除计数」只清当前显示的那个功能的统计数值；「清空通知与记录」清空三个功能的
-    通知列表并连带清空操作记录。
-    """
-    api = f"plugin/{plugin_id}/view?apikey={api_token}"
-    menu = {
-        "component": "div",
-        "props": {"class": "cd2strm-menu"},
-        "content": [
-            _button(api, {"view": "sync"}, "STRM 同步", "mdi-sync", "primary" if view == "sync" else "grey"),
-            _button(
-                api,
-                {"view": "organize"},
-                "媒体整理",
-                "mdi-folder-move",
-                "primary" if view == "organize" else "grey",
-            ),
-            _button(
-                api,
-                {"view": "mirror"},
-                "镜像移动",
-                "mdi-swap-horizontal",
-                "primary" if view == "mirror" else "grey",
-            ),
-        ],
-    }
-    msglog = {
-        "component": "div",
-        "props": {"class": "cd2strm-msglog"},
-        "content": [
-            {"component": "span", "props": {"class": "cd2strm-stripe"}},
-            {"component": "span", "props": {"class": "cd2strm-mtitle"}, "text": "消息与日志"},
-            {"component": "span", "props": {"class": "cd2strm-sp"}},
-            _button(
-                f"plugin/{plugin_id}/refresh?apikey={api_token}",
-                {},
-                "刷新",
-                "mdi-refresh",
-                "primary",
-            ),
-            _button(
-                f"plugin/{plugin_id}/clear-count?apikey={api_token}",
-                {"scope": view},
-                "清除计数",
-                "mdi-counter",
-                "grey",
-            ),
-            _button(
-                f"plugin/{plugin_id}/clear-notify?apikey={api_token}",
-                {"scope": "all", "target": "all"},
-                "清空通知与记录",
-                "mdi-delete-outline",
-                "warning",
-            ),
-            _button(
-                f"plugin/{plugin_id}/clear-log?apikey={api_token}",
-                {},
-                "清空日志",
-                "mdi-delete-outline",
-                "error",
-                "",
-                "flat",
-            ),
-        ],
-    }
-    return {"component": "div", "props": {"class": "cd2strm-top"}, "content": [menu, msglog]}
-
-
-def _organize_ignored_card(ignored: List[Dict[str, Any]]) -> Dict[str, Any]:
-    """未匹配的整理通知卡片（默认折叠）：时间 / 变更 / 路径 / 新路径 / 原因。"""
-    head = {
-        "component": "div",
-        "props": {"class": "cd2strm-tr th ign"},
-        "content": [
-            {"component": "div", "props": {"class": "h"}, "text": "时间"},
-            {"component": "div", "props": {"class": "h"}, "text": "变更"},
-            {"component": "div", "props": {"class": "h"}, "text": "路径"},
-            {"component": "div", "props": {"class": "h"}, "text": "新路径"},
-            {"component": "div", "props": {"class": "h"}, "text": "原因"},
-        ],
-    }
+def _unmatched_ignored_box(ignored: List[Dict[str, Any]], title: str) -> Dict[str, Any]:
+    cols = "96px 72px 1fr 200px"
     rows: List[Dict[str, Any]] = []
-    if not ignored:
-        rows.append({"component": "div", "props": {"class": "cd2strm-count"}, "text": "暂无未匹配通知"})
-    for item in ignored:
-        rows.append(
-            {
-                "component": "div",
-                "props": {"class": "cd2strm-tr ign"},
-                "content": [
-                    {"component": "div", "props": {"class": "cd2strm-t"}, "text": str(item.get("time") or "")},
-                    {
-                        "component": "div",
-                        "content": [
-                            _chip(
-                                CHANGE_LABELS.get(str(item.get("change_type") or ""), "变更"),
-                                CHANGE_TONES.get(str(item.get("change_type") or ""), "grey"),
-                            )
-                        ],
-                    },
-                    {"component": "div", "props": {"class": "cd2strm-pth"}, "text": str(item.get("path") or "")},
-                    {
-                        "component": "div",
-                        "props": {"class": "cd2strm-pth"},
-                        "text": str(item.get("new_path") or "—"),
-                    },
-                    {"component": "div", "props": {"class": "cd2strm-s"}, "text": str(item.get("reason") or "")},
-                ],
-            }
-        )
-    return {
-        "component": "div",
-        "props": {"class": "cd2strm-panel", "style": {**BLOCK_BORDERS["others"]}},
-        "content": [
-            {
-                "component": "div",
-                "props": {"class": "cd2strm-phead"},
-                "content": [
-                    {"component": "span", "props": {"class": "cd2strm-stripe"}},
-                    {"component": "span", "text": f"未匹配的整理通知 · {len(ignored)} 条"},
-                    {"component": "span", "props": {"class": "cd2strm-sp"}},
-                    {
-                        "component": "span",
-                        "props": {"class": "cd2strm-hint"},
-                        "text": "收到通知但没被整理受理的记录（原因见右侧）",
-                    },
-                ],
-            },
-            {
-                "component": "div",
-                "props": {"class": "cd2strm-sub"},
-                "content": [
-                    {
-                        "component": "details",
-                        "props": {"class": "cd2strm-fold", "style": {**BLOCK_BORDERS["others"]}},
-                        "content": [
-                            {"component": "summary", "text": "展开查看明细"},
-                            {"component": "div", "props": {"class": "cd2strm-feed", "style": dict(FEED_BOX_STYLE)}, "content": [head, *rows]},
-                        ],
-                    }
-                ],
-            },
-        ],
-    }
-
-
-def _record_entries(records: List[Dict[str, Any]], kind: str) -> List[Dict[str, Any]]:
-    """把整理 / 镜像记录整理成「可合并条目」：时间 + 触发 + 结果 + 目录 + 明细行。
-
-    明细行沿用两个视图原有的表格行，保证逐条内容不丢；聚合与展示交给下面几个构件。
-    """
-    entries: List[Dict[str, Any]] = []
-    for item in records:
-        if kind == "organize":
-            path = str(item.get("file") or "")
-            extra = str(item.get("media") or "")
-            node = _organize_record_node(item)
-        else:
-            path = str(item.get("path") or "")
-            extra = ""
-            node = _mirror_record_node(item)
-        directory, name = _split_path(path)
-        entries.append(
-            {
-                "time": str(item.get("time") or ""),
-                "trigger": str(item.get("trigger") or ""),
-                "result": str(item.get("result") or ""),
-                "dir": directory,
-                "name": name,
-                "extra": extra,
-                "node": node,
-            }
-        )
-    return entries
-
-
-def _merge_entries(entries: List[Dict[str, Any]], seconds: int) -> List[List[Dict[str, Any]]]:
-    """相邻的「同触发方式 + 同目录」记录合并成组（与操作记录同一套规则）。"""
-    if seconds <= 0:
-        return [[entry] for entry in entries]
-    groups: List[Dict[str, Any]] = []
-    for entry in entries:
-        stamp = _time_seconds(entry["time"])
-        key = (entry["trigger"], entry["dir"])
-        if groups:
-            current = groups[-1]
-            if (
-                current["key"] == key
-                and stamp is not None
-                and current["last"] is not None
-                and abs(current["last"] - stamp) <= seconds
-                and abs(current["first"] - stamp) <= MERGE_SPAN_LIMIT
-            ):
-                current["rows"].append(entry)
-                current["last"] = stamp
-                continue
-        groups.append({"key": key, "rows": [entry], "first": stamp, "last": stamp})
-    return [item["rows"] for item in groups]
-
-
-def _record_entry_group(rows: List[Dict[str, Any]]) -> Dict[str, Any]:
-    """把多条记录渲染成一条聚合行（标签 + 计数 + 可展开明细），与操作记录聚合并行同款。"""
-    first = rows[0]
-    directory = first["dir"]
-    total = len(rows)
-    ok = sum(1 for item in rows if item["result"] == "success")
-    skipped = sum(1 for item in rows if item["result"] == "skipped")
-    failed = total - ok - skipped
-    tail = "/".join([part for part in directory.split("/") if part][-2:]) or directory
-    head: List[Dict[str, Any]] = [
-        _chip(
-            "事件" if first["trigger"] == "event" else "手动",
-            "info" if first["trigger"] == "event" else "grey",
-        ),
-        {"component": "span", "props": {"class": "nm", "title": directory}, "text": tail or "（无目录）"},
-        {"component": "span", "props": {"class": "cnt"}, "text": f"{total} 次"},
-    ]
-    meta: List[Dict[str, Any]] = [
-        {"component": "span", "props": {"class": "cd2strm-st ok"}, "text": f"成功 {ok}"}
-    ]
-    if skipped:
-        meta.append({"component": "span", "props": {"class": "cd2strm-st skip"}, "text": f"跳过 {skipped}"})
-    if failed:
-        meta.append({"component": "span", "props": {"class": "cd2strm-st bad"}, "text": f"失败 {failed}"})
-    if first.get("extra"):
-        meta.append(_chip(str(first["extra"]), "grey"))
-    if total > 1:
-        span = abs(
-            (_time_seconds(rows[0]["time"]) or 0) - (_time_seconds(rows[-1]["time"]) or 0)
-        )
-        meta.append({"component": "span", "props": {"class": "cd2strm-res"}, "text": f"历时 {span}s"})
-    meta.append(
-        {
-            "component": "span",
-            "props": {"class": "chev"},
-            "content": [
-                {"component": "span", "props": {"class": "cd2strm-gclosed"}, "text": f"展开 {total} 条 ▾"},
-                {"component": "span", "props": {"class": "cd2strm-gopen"}, "text": f"收起 {total} 条 ▴"},
-            ],
-        }
-    )
-    times = [str(item["time"]) for item in rows]
-    range_text = times[0] if len(times) == 1 else f'{times[-1].split(" ")[-1]}–{times[0].split(" ")[-1]}'
-    props: Dict[str, Any] = {"class": "cd2strm-gwrap"}
-    if failed:
-        props["open"] = True
-    return {
-        "component": "details",
-        "props": props,
-        "content": [
-            {
-                "component": "summary",
-                "content": [
-                    {"component": "span", "props": {"class": "tm"}, "text": range_text},
-                    {
-                        "component": "span",
-                        "props": {"class": "rail"},
-                        "content": [{"component": "span", "props": {"class": "dot"}}],
-                    },
-                    {
-                        "component": "div",
-                        "content": [
-                            {"component": "div", "props": {"class": "cd2strm-gsum"}, "content": head},
-                            {"component": "div", "props": {"class": "dr", "title": directory}, "text": directory},
-                            {"component": "div", "props": {"class": "mt"}, "content": meta},
-                        ],
-                    },
-                ],
-            },
-            {
-                "component": "div",
-                "props": {"class": "cd2strm-gdet"},
-                "content": [item["node"] for item in rows],
-            },
-        ],
-    }
-
-
-def _records_feed(
-    title: str, entries: List[Dict[str, Any]], seconds: int, table_head: Dict[str, Any]
-) -> Dict[str, Any]:
-    """记录区（与 STRM 页的操作记录同款）：合并聚合行 + 固定高度滚动框 + 计数徽章。"""
-    groups = _merge_entries(entries, seconds)
-    total = len(entries)
-    items: List[Dict[str, Any]] = [
-        group[0]["node"] if len(group) == 1 else _record_entry_group(group) for group in groups
-    ]
-    if not items:
-        items = [{"component": "div", "props": {"class": "cd2strm-count"}, "text": f"暂无{title}"}]
-    head_content: List[Dict[str, Any]] = [
-        {"component": "span", "props": {"class": "cd2strm-fh"}, "text": title},
-        _chip(f"共 {total} 条", "grey"),
-    ]
-    if len(groups) < total:
-        head_content.append(_chip(f"合并为 {len(groups)} 组", "primary"))
-    head_content.append(
-        {"component": "span", "props": {"class": "cd2strm-count"}, "text": f"已显示最新 {total} 条"}
-    )
-    return {
-        "component": "div",
-        "props": {"class": "cd2strm-fsec"},
-        "content": [
-            {"component": "div", "props": {"class": "cd2strm-fhead"}, "content": head_content},
-            {
-                "component": "div",
-                "props": {"class": "cd2strm-feed", "style": dict(FEED_BOX_STYLE)},
-                "content": [table_head, *items],
-            },
-        ],
-    }
-
-
-def _organize_record_node(item: Dict[str, Any]) -> Dict[str, Any]:
-    """单条整理记录的明细行（沿用原有表格列）。"""
-    result = str(item.get("result") or "")
-    if result == "success":
-        result_class, result_text = "cd2strm-ok", "成功"
-    elif result == "skipped":
-        result_class, result_text = "cd2strm-skip", "跳过"
-    else:
-        result_class, result_text = "cd2strm-bad", "失败"
-    return {
-        "component": "div",
-        "props": {"class": "cd2strm-tr org"},
-        "content": [
-            {"component": "div", "props": {"class": "cd2strm-t"}, "text": str(item.get("time") or "")},
-            {
-                "component": "div",
-                "content": [
-                    _chip(
-                        "事件" if item.get("trigger") == "event" else "手动",
-                        "info" if item.get("trigger") == "event" else "",
-                    )
-                ],
-            },
-            {
-                "component": "div",
-                "props": {"class": result_class, "title": str(item.get("message") or "")},
-                "text": result_text,
-            },
-            {
-                "component": "div",
-                "props": {"class": "cd2strm-pth", "title": str(item.get("file") or "")},
-                "text": str(item.get("file") or ""),
-            },
-            {
-                "component": "div",
-                "props": {
-                    "class": "cd2strm-s",
-                    "title": str(item.get("media") or item.get("message") or ""),
-                },
-                "text": str(item.get("media") or "—"),
-            },
-        ],
-    }
-def _organize_records_head() -> Dict[str, Any]:
-    """整理记录的表头（明细行仍按这五列展示）。"""
-    return {
-        "component": "div",
-        "props": {"class": "cd2strm-tr th org"},
-        "content": [
-            {"component": "div", "props": {"class": "h"}, "text": "时间"},
-            {"component": "div", "props": {"class": "h"}, "text": "触发"},
-            {"component": "div", "props": {"class": "h"}, "text": "结果"},
-            {"component": "div", "props": {"class": "h"}, "text": "文件"},
-            {"component": "div", "props": {"class": "h"}, "text": "媒体"},
-        ],
-    }
-
-
-def _organize_group_card(
-    plugin_id: str,
-    api_token: str,
-    index: int,
-    rule: OrganizeRule,
-    stats: Dict[str, Any],
-    records: List[Dict[str, Any]],
-    hit_events: Optional[List[Dict[str, Any]]] = None,
-    page_size: int = 5,
-    merge_seconds: int = 0,
-) -> Dict[str, Any]:
-    """整理组面板：路径 + 按钮 + 整理记录（合并聚合行）+ CD2 通知时间线。"""
-    name = rule.display_name(index)
-    accent = GROUP_COLORS[index % len(GROUP_COLORS)]
-    head: List[Dict[str, Any]] = [
-        {
-            "component": "span",
-            "props": {"class": "cd2strm-stripe", "style": {"background": accent, "width": "5px"}},
-        },
-        {
-            "component": "span",
-            "props": {
-                "class": "cd2strm-idx",
-                "style": {
-                    "background": accent,
-                    "color": "#fff",
-                    "border-radius": "4px",
-                    "padding": "0 6px",
-                    "line-height": "18px",
-                    "font-weight": "700",
-                },
-            },
-            "text": str(index + 1),
-        },
-        {"component": "span", "text": name},
-        _chip("通知开" if rule.notify else "通知关", "primary" if rule.notify else "grey"),
-        {"component": "span", "props": {"class": "cd2strm-sp"}},
-        {
-            "component": "span",
-            "props": {"class": "cd2strm-meta"},
-            "text": f"上次整理 {stats.get('time') or '—'}",
-        },
-        _enable_row(plugin_id, api_token, "organize", index, rule.enabled),
-    ]
-    sub: List[Dict[str, Any]] = [
-        {
-            "component": "div",
-            "props": {"class": "cd2strm-paths"},
-            "content": [
-                _path_cell("源目录", rule.src.strip() or "未配置"),
-                _path_cell("目的目录", rule.dst.strip() or "未配置"),
-            ],
-        },
-        {
-            "component": "div",
-            "props": {"class": "cd2strm-btns"},
-            "content": [
-                _button(
-                    f"plugin/{plugin_id}/organize?apikey={api_token}",
-                    {"operation": "delete", "index": index},
-                    "删除这一组",
-                    "mdi-delete",
-                    "error",
-                ),
-                _button(
-                    f"plugin/{plugin_id}/organize-scan?apikey={api_token}",
-                    {"index": index},
-                    "立即整理",
-                    "mdi-folder-move",
-                    "primary",
-                ),
-            ],
-        },
-        # 记录在上、CD2 通知在下（与 STRM 同步页一致）
-        _records_feed("整理记录", _record_entries(records, "organize"), merge_seconds, _organize_records_head()),
-        _sync_feed(
-            1,
-            page_size,
-            _merge_events(hit_events or [], merge_seconds),
-            None,
-            None,
-            "暂无命中通知：只有命中本整理组规则的通知才会出现在这里。",
-        ),
-    ]
-    props: Dict[str, Any] = {
-        "class": "cd2strm-group",
-        "open": True,
-        "style": {**_accent_border(accent, "1.5px", 0.65), "border-radius": "10px"},
-    }
-    return {
-        "component": "details",
-        "props": props,
-        "content": [
-            {
-                "component": "summary",
-                "props": {"class": "cd2strm-phead", "style": {"background": _tint(accent, 0.18)}},
-                "content": head,
-            },
-            {"component": "div", "props": {"class": "cd2strm-sub"}, "content": sub},
-        ],
-    }
-
-
-def _result_class(result: str) -> str:
-    """记录结果 → 状态类名（三态：成功 / 跳过 / 失败）。"""
-    if result == "success":
-        return "cd2strm-ok"
-    if result == "skipped":
-        return "cd2strm-skip"
-    return "cd2strm-bad"
-
-
-def _result_text(result: str) -> str:
-    """记录结果 → 中文文案（与整理页一致）。"""
-    if result == "success":
-        return "成功"
-    if result == "skipped":
-        return "跳过"
-    return "失败"
-
-
-def _mirror_record_node(item: Dict[str, Any]) -> Dict[str, Any]:
-    """单条镜像记录的明细行（沿用原有表格列）。"""
-    return {
-        "component": "div",
-        "props": {"class": "cd2strm-tr mir"},
-        "content": [
-            {"component": "div", "props": {"class": "cd2strm-t"}, "text": str(item.get("time") or "")},
-            {
-                "component": "div",
-                "content": [
-                    _chip(
-                        "事件" if item.get("trigger") == "event" else "手动",
-                        "info" if item.get("trigger") == "event" else "grey",
-                    )
-                ],
-            },
-            {
-                "component": "div",
-                "props": {
-                    "class": _result_class(str(item.get("result") or "")),
-                    "title": str(item.get("message") or ""),
-                },
-                "text": _result_text(str(item.get("result") or "")),
-            },
-            {
-                "component": "div",
-                "props": {"class": "cd2strm-pth", "title": str(item.get("path") or "")},
-                "text": str(item.get("path") or ""),
-            },
-            {
-                "component": "div",
-                "props": {"class": "cd2strm-s", "title": str(item.get("target") or "")},
-                "text": str(item.get("target") or ""),
-            },
-        ],
-    }
-def _mirror_records_head() -> Dict[str, Any]:
-    """镜像记录的表头。"""
-    return {
-        "component": "div",
-        "props": {"class": "cd2strm-tr th mir"},
-        "content": [
-            {"component": "div", "props": {"class": "h"}, "text": "时间"},
-            {"component": "div", "props": {"class": "h"}, "text": "触发"},
-            {"component": "div", "props": {"class": "h"}, "text": "结果"},
-            {"component": "div", "props": {"class": "h"}, "text": "监听目录对象"},
-            {"component": "div", "props": {"class": "h"}, "text": "移动项"},
-        ],
-    }
-
-
-def _mirror_ignored_card(ignored: List[Dict[str, Any]]) -> Dict[str, Any]:
-    """未匹配的镜像通知（默认折叠，便于自查为什么没处理）。"""
-    rows: List[Dict[str, Any]] = [
-        {
-            "component": "div",
-            "props": {"class": "cd2strm-tr th ign"},
-            "content": [
-                {"component": "div", "props": {"class": "h"}, "text": "时间"},
-                {"component": "div", "props": {"class": "h"}, "text": "变更"},
-                {"component": "div", "props": {"class": "h"}, "text": "路径"},
-                {"component": "div", "props": {"class": "h"}, "text": "原因"},
-                {"component": "div", "props": {"class": "h"}, "text": "来源"},
-            ],
-        }
-    ]
-    for item in ignored[-20:]:
-        rows.append(
-            {
-                "component": "div",
-                "props": {"class": "cd2strm-tr ign"},
-                "content": [
-                    {"component": "div", "props": {"class": "cd2strm-t"}, "text": str(item.get("time") or "")},
-                    {
-                        "component": "div",
-                        "content": [
-                            # 与整理页一致：变更用中文徽章并按类型着色
-                            _chip(
-                                CHANGE_LABELS.get(str(item.get("change_type") or ""), "变更"),
-                                CHANGE_TONES.get(str(item.get("change_type") or ""), "grey"),
-                            )
-                        ],
-                    },
-                    {
-                        "component": "div",
-                        "props": {
-                            "class": "cd2strm-pth",
-                            "title": str(item.get("path") or ""),
-                        },
-                        "text": str(item.get("path") or ""),
-                    },
-                    {
-                        "component": "div",
-                        "props": {
-                            "class": "cd2strm-s cd2strm-bad",
-                            "title": str(item.get("reason") or ""),
-                        },
-                        "text": str(item.get("reason") or ""),
-                    },
-                    {
-                        "component": "div",
-                        "props": {"class": "cd2strm-s"},
-                        "text": str(item.get("source") or ""),
-                    },
-                ],
-            }
-        )
-    return {
-        "component": "details",
-        "props": {"class": "cd2strm-fold", "style": {**BLOCK_BORDERS["others"]}},
-        "content": [
-            {"component": "summary", "text": f"未匹配的镜像通知 · {len(ignored)} 条"},
-            {"component": "div", "content": rows},
-        ],
-    }
-
-
-def _mirror_group_card(
-    plugin_id: str,
-    api_token: str,
-    index: int,
-    rule: MirrorRule,
-    stats: Dict[str, Any],
-    records: List[Dict[str, Any]],
-    hit_events: Optional[List[Dict[str, Any]]] = None,
-    merge_seconds: int = 0,
-) -> Dict[str, Any]:
-    """镜像组面板：三项路径 + 按钮 + 镜像记录（合并聚合行）+ CD2 通知时间线。"""
-    accent = GROUP_COLORS[index % len(GROUP_COLORS)]
-    head: List[Dict[str, Any]] = [
-        {
-            "component": "span",
-            "props": {"class": "cd2strm-stripe", "style": {"background": accent, "width": "5px"}},
-        },
-        {
-            "component": "span",
-            "props": {
-                "class": "cd2strm-idx",
-                "style": {
-                    "background": accent,
-                    "color": "#fff",
-                    "border-radius": "4px",
-                    "padding": "0 6px",
-                    "line-height": "18px",
-                    "font-weight": "700",
-                },
-            },
-            "text": str(index + 1),
-        },
-        {"component": "span", "text": rule.display_name(index)},
-        _chip(f"保护 {len(rule.protect_list)} 项", "primary" if rule.protect_list else "grey"),
-        {"component": "span", "props": {"class": "cd2strm-sp"}},
-        {
-            "component": "span",
-            "props": {"class": "cd2strm-meta"},
-            "text": f"上次 {stats.get('time') or '—'}",
-        },
-        _enable_row(plugin_id, api_token, "mirror", index, rule.enabled),
-    ]
-    body: List[Dict[str, Any]] = [
-        {
-            "component": "div",
-            "props": {"class": "cd2strm-paths"},
-            "content": [
-                _path_cell("监听目录", rule.path1.strip() or "未配置"),
-                _path_cell("镜像目录", rule.path2.strip() or "未配置"),
-                _path_cell("回收站", rule.path3.strip() or "未配置"),
-            ],
-        },
-        {
-            "component": "div",
-            "props": {"class": "cd2strm-btns"},
-            "content": [
-                _button(
-                    f"plugin/{plugin_id}/mirror?apikey={api_token}",
-                    {"index": index, "operation": "delete"},
-                    "删除这一组",
-                    "mdi-delete-outline",
-                    "error",
-                ),
-            ],
-        },
-        # 记录在上、CD2 通知在下（与 STRM 同步页一致）
-        _records_feed("镜像记录", _record_entries(records, "mirror"), merge_seconds, _mirror_records_head()),
-        _sync_feed(
-            1,
-            5,
-            _merge_events(hit_events or [], merge_seconds),
-            None,
-            None,
-            "暂无命中通知：只有监听目录里的删除通知才会命中本镜像组。",
-        ),
-    ]
-    return _collapsible(
-        summary=head,
-        body=body,
-        opened=True,
-        css="cd2strm-group",
-        summary_style={"background": _tint(accent, 0.18)},
-        # 展开后的整块外框也用该组标识色
-        style={**_accent_border(accent, "1.5px", 0.65), "border-radius": "10px"},
-    )
-
-
-def _safe_count(stats: Dict[str, Any], key: str) -> int:
-    """从统计字典里安全取整数。"""
-    try:
-        return int(stats.get(key) or 0)
-    except (TypeError, ValueError):
-        return 0
-
-
-def _rule_group_card(
-    plugin_id: str,
-    api_token: str,
-    index: int,
-    rule: SyncRule,
-    stats: Dict[str, Any],
-    events: List[Dict[str, Any]],
-    actions: List[Dict[str, Any]],
-    page: int,
-    page_size: int,
-    progress: Optional[Dict[str, Any]] = None,
-    merge_seconds: int = 0,
-) -> Dict[str, Any]:
-    """构建单个目录组卡片：标题徽章、路径、操作按钮与该组的通知、操作记录。"""
-    base = f"plugin/{plugin_id}"
-    suffix = f"?apikey={api_token}"
-    key = str(index)
-    precise = (rule.process_mode or "precise") == "precise"
-    failures = _safe_count(stats, "links_failed") + _safe_count(stats, "metadata_failed")
-    body: List[Dict[str, Any]] = [
-        {
-            "component": "div",
-            "props": {"class": "cd2strm-paths"},
-            "content": [
-                _path_cell("源目录", rule.media_dir or "未设置"),
-                _path_cell("目的目录", rule.local_dir or "未设置"),
-            ],
-        },
-    ]
-    if progress:
-        body.insert(
-            2,
-            {
-                "component": "div",
-                "props": {"class": "cd2strm-progress"},
-                "content": [
-                    {
-                        "component": "VProgressLinear",
-                        "props": {"indeterminate": True, "height": 4, "rounded": True},
-                    },
-                    {
-                        "component": "div",
-                        "props": {"class": "cd2strm-hint"},
-                        "text": (
-                            f"扫描中：已处理 {progress.get('scanned', 0)} 个"
-                            f" · 用时 {progress.get('elapsed', 0)}s"
-                            f" · 阶段：{progress.get('stage') or '准备'}"
-                        ),
-                    },
-                ],
-            },
-        )
-    if stats.get("error"):
-        body.append(
-            {
-                "component": "div",
-                "props": {"class": "cd2strm-alert bad"},
-                "content": [
-                    {
-                        "component": "span",
-                        "props": {"class": "cd2strm-bad"},
-                        "text": "最近错误",
-                    },
-                    {"component": "span", "text": str(stats["error"])},
-                ],
-            }
-        )
-    body.append(
-        {
-            "component": "div",
-            "props": {"class": "cd2strm-btns"},
-            "content": [
-                _button(
-                    f"{base}/rule{suffix}",
-                    {"index": index, "operation": "delete"},
-                    "删除这一组",
-                    "mdi-delete",
-                    "error",
-                ),
-                _button(
-                    f"{base}/scan{suffix}",
-                    {"index": index},
-                    "立即扫描",
-                    "mdi-magnify-scan",
-                    "primary",
-                ),
-            ],
-        }
-    )
-    note_groups = _merge_events(events, merge_seconds)
-    act_groups = _merge_actions(actions, merge_seconds)
-    pairs = _pair_groups(note_groups, act_groups)
-    reverse_pairs = {
-        act_index: note_index
-        for note_index, act_indexes in pairs.items()
-        for act_index in act_indexes
-    }
-    # 先操作记录（做了什么、生成了什么），再 CD2 通知（收到什么），两边按目录与时间对应
-    body.append(_record_feed(page, page_size, act_groups, reverse_pairs, note_groups))
-    body.append(_sync_feed(page, page_size, note_groups, pairs, act_groups))
-    body.append(
-        _pager(
-            plugin_id,
-            api_token,
-            key,
-            page,
-            page_size,
-            max(len(note_groups), len(act_groups)),
-        )
-    )
-    # 头部：标识色条（每组一色）+ 序号徽章 + 组名 + 状态徽章 + 上次处理时间；
-    # 全部目录组默认展开（用户要求），需要收起时点标题
-    accent = GROUP_COLORS[index % len(GROUP_COLORS)]
-    head: List[Dict[str, Any]] = [
-        {
-            "component": "span",
-            "props": {
-                "class": "cd2strm-stripe",
-                "style": {"background": accent, "width": "5px"},
-            },
-        }
-    ]
-    head.append(
-        {
-            "component": "span",
-            "props": {
-                "class": "cd2strm-idx",
-                "style": {
-                    "background": accent,
-                    "color": "#fff",
-                    "border-radius": "4px",
-                    "padding": "0 6px",
-                    "line-height": "18px",
-                    "font-weight": "700",
-                },
-                "title": f"第 {index + 1} 组",
-            },
-            "text": str(index + 1),
-        }
-    )
-    head.append(
-        _text_node(rule.name or f"目录组 {index + 1}", "text-body-1", {"font-weight": "600"})
-    )
-    head.append(_chip("精确" if precise else "目录扫描", "primary"))
-    head.append(
-        _chip(
-            "定时扫描：开" if rule.schedule_enabled else "定时扫描：关",
-            "success" if rule.schedule_enabled else "grey",
-        )
-    )
-    if progress:
-        head.append(_chip("正在扫描", "warn"))
-    if failures:
-        head.append(_chip(f"失败 {failures}", "error"))
-    if has_nested_target(rule):
-        head.append(_chip("目的目录在源目录内（已自动排除）", "error"))
-    head.append({"component": "span", "props": {"class": "cd2strm-sp"}})
-    head.append(
-        {
-            "component": "span",
-            "props": {
-                "class": "cd2strm-meta",
-                "title": "该组最近一次处理（事件 / 手动 / 定时）的时间",
-            },
-            "text": f"上次 {stats.get('time') or '无'}",
-        }
-    )
-    head.append(_enable_row(plugin_id, api_token, "sync", index, rule.enabled))
-    return _collapsible(
-        summary=head,
-        body=body,
-        opened=True,
-        css="cd2strm-group",
-        # 整个组头一行染成该组的标识色（左侧再压一条实色竖条），一眼区分是哪一组
-        summary_style={"background": _tint(accent, 0.18)},
-        # 展开后的整块外框也用该组标识色
-        style={**_accent_border(accent, "1.5px", 0.65), "border-radius": "10px"},
-    )
-
-
-def _collapsible(
-    summary: List[Dict[str, Any]],
-    body: List[Dict[str, Any]],
-    opened: bool = False,
-    css: str = "",
-    summary_style: Optional[Dict[str, Any]] = None,
-    style: Optional[Dict[str, Any]] = None,
-) -> Dict[str, Any]:
-    """构造原生可折叠块：details + summary，opened 决定默认是否展开。
-
-    summary_style 用于给折叠头整行上色（目录组标识色）。
-    """
-    classes = "cd2strm-fold"
-    if css:
-        classes = f"{classes} {css}"
-    props: Dict[str, Any] = {"class": classes}
-    if opened:
-        props["open"] = True
-    if style:
-        props["style"] = dict(style)
-    summary_props: Dict[str, Any] = {}
-    if summary_style:
-        summary_props["style"] = dict(summary_style)
-    return {
-        "component": "details",
-        "props": props,
-        "content": [
-            {"component": "summary", "props": summary_props, "content": summary},
-            {"component": "div", "props": {"class": "cd2strm-sub"}, "content": body},
-        ],
-    }
-
-
-# ---------------------------------------------------------------- 详情页 C 布局构建件
-# 「活动流 + 常驻侧栏」：左栏按目录组给出时间线式的通知与操作记录流，右栏常驻运行状态与目录组导览。
-# 本组构件只做排布与呈现；按钮、开关、分页、接口调用一律沿用原有构件，保证功能不丢。
-
-
-def _split_path(path: str) -> tuple:
-    """把路径拆成（目录, 文件名）：文件名在活动流里加粗，目录淡显。"""
-    head, _, tail = path.rpartition("/")
-    return head, tail
-
-
-def _side_card(title: str, content: List[Dict[str, Any]]) -> Dict[str, Any]:
-    """构造侧栏卡片（标题 + 若干内容节点）。"""
-    return {
-        "component": "div",
-        "props": {"class": "cd2strm-scard"},
-        "content": [
-            {"component": "div", "props": {"class": "hd"}, "text": title},
-            *content,
-        ],
-    }
-
-
-def _status_line(
-    title: str,
-    parts: List[Tuple[str, str, str]],
-    chips: Optional[List[Tuple[str, str]]] = None,
-    hint: str = "",
-    alerts: Optional[List[str]] = None,
-) -> Dict[str, Any]:
-    """一行式状态行（与「连接状态」同款）：标题 + 若干「标签 值」+ 徽章 + 提示 + 红色告警。
-
-    整理 / 镜像两个视图的状态区用它替代原来那块面板+KPI 网格，保持三个视图观感一致。
-    """
-    content: List[Dict[str, Any]] = [
-        {"component": "span", "props": {"class": "cd2strm-fh"}, "text": title}
-    ]
-    for label, value, tone in parts:
-        content.append({"component": "span", "props": {"style": dict(CONN_SEP_STYLE)}})
-        content.append(
-            {
-                "component": "span",
-                "props": {"style": {"display": "inline-flex", "align-items": "baseline", "gap": "5px"}},
-                "content": [
-                    {"component": "span", "props": {"class": "cd2strm-count"}, "text": label},
-                    {"component": "span", "props": {"class": f"cd2strm-st {tone}".strip()}, "text": value},
-                ],
-            }
-        )
-    for text, tone in chips or []:
-        content.append(_chip(text, tone))
-    if hint:
-        content.append(
-            {"component": "span", "props": {"class": "cd2strm-hint", "style": {"margin": "0"}}, "text": hint}
-        )
-    for text in alerts or []:
-        content.append({"component": "span", "props": {"class": "cd2strm-bad"}, "text": text})
-    return {
-        "component": "div",
-        "props": {"class": "cd2strm-connline", "style": {**CONN_LINE_STYLE, **BLOCK_BORDERS["conn"]}},
-        "content": content,
-    }
-
-
-def _organize_status_line(status: Dict[str, Any], group_count: int) -> Dict[str, Any]:
-    """媒体整理的状态一行式。"""
-    enabled = bool(status.get("organize_enabled"))
-    alerts: List[str] = []
-    if not enabled:
-        alerts.append("媒体整理当前未启用：到配置页「媒体整理配置」里开启并填写整理组")
-    if status.get("last_error"):
-        alerts.append(f"最近错误：{status['last_error']}")
-    return _status_line(
-        "整理状态",
-        [
-            ("收到通知", str(status.get("accepted", 0)), ""),
-            ("待整理", str(status.get("pending", 0)), "muted"),
-            ("正在整理", str(status.get("running", 0)), "muted"),
-            ("整理组", f"{group_count} 组", "muted"),
-            ("整理记录", f"{int(status.get('record_count') or 0)} 条", "muted"),
-        ],
-        chips=[
-            ("已启用" if enabled else "未启用", "success" if enabled else "grey"),
-            ("通知开" if status.get("notify") else "通知关", "primary" if status.get("notify") else "grey"),
-            ("通知来源：与 STRM 同步共用", "grey"),
-            ("整理链：MoviePilot TransferChain", "grey"),
-        ],
-        alerts=alerts,
-    )
-
-
-def _mirror_status_line(status: Dict[str, Any], group_count: int) -> Dict[str, Any]:
-    """镜像移动的状态一行式（含预演模式提醒）。"""
-    enabled = bool(status.get("enabled"))
-    dry_run = bool(status.get("dry_run", True))
-    return _status_line(
-        "镜像状态",
-        [
-            ("受理通知", str(status.get("accepted", 0)), ""),
-            ("移动文件", str(status.get("moved_files", 0)), "ok"),
-            ("移动目录", str(status.get("moved_dirs", 0)), "ok"),
-            ("保护跳过", str(status.get("protected", 0)), "muted"),
-            ("失败", str(status.get("failed", 0)), "bad" if status.get("failed") else "muted"),
-            ("共", f"{group_count} 组", "muted"),
-        ],
-        chips=[
-            ("已启用" if enabled else "已停用", "success" if enabled else "grey"),
-            ("预演模式（不移动文件）" if dry_run else "正式执行（会移动文件）", "warn" if dry_run else "error"),
-        ],
-        hint=(
-            "预演模式开启时只记录「将要移动什么」，不会真正移动文件"
-            if dry_run
-            else "监听目录里删除什么，就把镜像目录里对应的对象移到回收站；保护白名单命中的对象不移动"
-        ),
-    )
-
-
-def _connection_line(status: Dict[str, Any]) -> Dict[str, Any]:
-    """连接状态一行式：标题 + 每路地址（状态点、主机、连接情况、消息数）+ 最近错误。"""
-    items: List[Dict[str, Any]] = [
-        {"component": "span", "props": {"class": "cd2strm-fh"}, "text": "连接状态"}
-    ]
-    connections = status.get("connections") or []
-    if not connections:
-        items.append(
-            {
-                "component": "span",
-                "props": {"class": "cd2strm-count"},
-                "text": "插件未启用" if not status.get("enabled") else "尚未配置 CloudDrive2 地址",
-            }
-        )
-    for index, item in enumerate(connections):
-        ok = bool(item.get("connected"))
-        host = str(item.get("host") or "")
-        items.append({"component": "span", "props": {"style": dict(CONN_SEP_STYLE)}})
-        addr: List[Dict[str, Any]] = [
-            {
-                "component": "span",
-                # 类名与内联样式都给上：类名沿用既有 CSS，内联保证宿主不应用注入样式时也正常
-                "props": {
-                    "class": "cd2strm-dot",
-                    "style": dict(
-                        CONN_DOT_STYLE,
-                        background=f"rgb(var(--v-theme-{'success' if ok else 'error'},46,125,50))",
-                    ),
-                },
-            },
-            {
-                "component": "span",
-                "text": str(item.get("label") or f"地址 {index + 1}"),
-            },
-        ]
-        if host:
-            addr.append(
-                {
-                    "component": "code",
-                    "props": {"title": host, "style": {"font-size": "11.5px", "opacity": ".85"}},
-                    "text": host,
-                }
-            )
-        addr.append(
-            {
-                "component": "span",
-                "props": {"class": "cd2strm-count"},
-                "text": f"{'已连接' if ok else '未连接'} · {int(item.get('message_count') or 0)} 条",
-            }
-        )
-        items.append({"component": "span", "props": {"class": "cd2strm-adr"}, "content": addr})
-    if status.get("last_error"):
-        items.append({"component": "span", "props": {"style": dict(CONN_SEP_STYLE)}})
-        items.append(
-            {
-                "component": "span",
-                "props": {"class": "cd2strm-bad", "title": str(status["last_error"])},
-                "text": f"最近错误：{status['last_error']}",
-            }
-        )
-    return {"component": "div", "props": {"class": "cd2strm-connline", "style": {**CONN_LINE_STYLE, **BLOCK_BORDERS["conn"]}}, "content": items}
-
-
-def _feed_line(event: Dict[str, Any]) -> Dict[str, Any]:
-    """把一条 CD2 通知渲染成活动流行：时间 / 轴点 / 变更+文件名 / 目录 / 结果。"""
-    path = str(event.get("path") or "")
-    directory, name = _split_path(path)
-    result = str(event.get("result") or "")
-    if not event.get("done"):
-        tone, state_text = "run", "处理中"
-    elif result.startswith("失败"):
-        tone, state_text = "bad", "失败"
-    elif result.startswith("跳过"):
-        tone, state_text = "skip", "跳过"
-    else:
-        tone, state_text = "ok", "完成"
-    if not result and not event.get("done"):
-        result = "等待处理"
-    head: List[Dict[str, Any]] = []
-    if event.get("own_move"):
-        # 镜像把对象移进回收站的回声：CD2 报的是 rename，但这里不该显示「改名」
-        head.append(_chip("移入回收站", "warn"))
-    else:
-        head.append(_change_chip(str(event.get("change_type") or "")))
-    outcome = str(event.get("outcome") or "")
-    if outcome and outcome != "已受理":
-        head.append(_chip(outcome, {"已忽略": "grey"}.get(outcome, "info")))
-    head.append(
-        {
-            "component": "span",
-            "props": {"class": "nm", "title": path},
-            "text": name or path or "（无路径）",
-        }
-    )
-    meta: List[Dict[str, Any]] = [
-        {"component": "span", "props": {"class": f"cd2strm-st {tone}".strip()}, "text": state_text},
-        {
-            "component": "span",
-            "props": {"class": "cd2strm-res", "title": result},
-            "text": result or "—",
-        },
-    ]
-    if event.get("internal"):
-        meta.append(_chip("自身生成", "grey"))
-    if event.get("source"):
-        meta.append(_chip(str(event["source"]), "grey"))
-    return {
-        "component": "div",
-        "props": {"class": f"cd2strm-fi {tone}".strip()},
-        "content": [
-            {"component": "span", "props": {"class": "tm"}, "text": str(event.get("time") or "")},
-            {
-                "component": "span",
-                "props": {"class": "rail"},
-                "content": [{"component": "span", "props": {"class": "dot"}}],
-            },
-            {
-                "component": "div",
-                "props": {"class": "bd"},
-                "content": [
-                    {"component": "div", "props": {"class": "top"}, "content": head},
-                    {"component": "div", "props": {"class": "dr", "title": path}, "text": directory or "/"},
-                    {"component": "div", "props": {"class": "mt"}, "content": meta},
-                ],
-            },
-        ],
-    }
-
-
-def _time_seconds(text: str) -> Optional[int]:
-    """把 MM-DD HH:MM:SS 里的时分秒换算成秒数（同一天内可比较）。"""
-    try:
-        _, clock = str(text).split(" ")
-        hour, minute, second = (int(item) for item in clock.split(":"))
-    except (ValueError, AttributeError):
-        return None
-    return (hour * 60 + minute) * 60 + second
-
-
-def _merge_kind(event: Dict[str, Any]) -> str:
-    """合并分类：自身「移入回收站」单独一类，其余按变更类型。"""
-    if event.get("own_move"):
-        return "move"
-    return str(event.get("change_type") or "")
-
-
-def _merge_events(
-    events: List[Dict[str, Any]], seconds: int
-) -> List[List[Dict[str, Any]]]:
-    """把相邻的「同目录 + 同类型」通知合并成组（events 为最新在前）。
-
-    合并条件：相邻两条间隔 ≤ seconds 且整组跨度 ≤ MERGE_SPAN_LIMIT；seconds ≤ 0 表示不合并。
-    """
-    if seconds <= 0:
-        return [[event] for event in events]
-    groups: List[Dict[str, Any]] = []
-    for event in events:
-        stamp = _time_seconds(str(event.get("time") or ""))
-        key = (_merge_kind(event), _split_path(str(event.get("path") or ""))[0])
-        if groups:
-            current = groups[-1]
-            if (
-                current["key"] == key
-                and stamp is not None
-                and current["last"] is not None
-                and abs(current["last"] - stamp) <= seconds
-                and abs(current["first"] - stamp) <= MERGE_SPAN_LIMIT
-            ):
-                current["events"].append(event)
-                current["last"] = stamp
-                continue
-        groups.append({"key": key, "events": [event], "first": stamp, "last": stamp})
-    return [item["events"] for item in groups]
-
-
-def _feed_group(
-    rows: List[Dict[str, Any]], paired_acts: Optional[List[Dict[str, Any]]] = None
-) -> Dict[str, Any]:
-    """把同目录同类型的多条通知渲染成一条可展开的聚合行（方案 A）。
-
-    摘要行给出：时间范围、变更徽章、目录尾两段、文件数、完成/等待/失败计数、历时、自身生成标记；
-    含失败或等待处理的组默认展开，纯完成组默认折叠（点标题展开逐条明细）。
-    若这一组与某组操作记录对应上，摘要里再补一段「→ 记录：新增 N · 失败 N」。
-    """
-    first = rows[0]
-    path = str(first.get("path") or "")
-    directory, _ = _split_path(path)
-    done = sum(1 for item in rows if item.get("done"))
-    waiting = len(rows) - done
-    failed = sum(1 for item in rows if "失败" in str(item.get("result") or ""))
-    skipped = sum(1 for item in rows if "跳过" in str(item.get("result") or ""))
-    if failed or waiting:
-        tone = "warn"
-    elif skipped and skipped == len(rows):
-        tone = "skip"
-    else:
-        tone = "ok"
-    head: List[Dict[str, Any]] = []
-    if first.get("own_move"):
-        head.append(_chip("移入回收站", "warn"))
-    else:
-        head.append(_change_chip(str(first.get("change_type") or "")))
-    tail = "/".join([item for item in directory.split("/") if item][-2:]) or directory
-    head.append(
-        {
-            "component": "span",
-            "props": {"class": "nm", "title": directory},
-            "text": tail or "（无目录）",
-        }
-    )
-    head.append(
-        {"component": "span", "props": {"class": "cnt"}, "text": f"{len(rows)} 个文件"}
-    )
-    counts: List[Dict[str, Any]] = [
-        {
-            "component": "span",
-            "props": {"class": f"cd2strm-st {tone}".strip()},
-            "text": f"完成 {done}",
-        }
-    ]
-    if waiting:
-        counts.append(
-            {"component": "span", "props": {"class": "cd2strm-st skip"}, "text": f"待回填 {waiting}"}
-        )
-    if skipped:
-        counts.append(
-            {"component": "span", "props": {"class": "cd2strm-st skip"}, "text": f"跳过 {skipped}"}
-        )
-    if failed:
-        counts.append(
-            {"component": "span", "props": {"class": "cd2strm-st bad"}, "text": f"失败 {failed}"}
-        )
-    span = abs((_time_seconds(str(rows[0].get("time") or "")) or 0)
-               - (_time_seconds(str(rows[-1].get("time") or "")) or 0))
-    if len(rows) > 1:
-        counts.append(
-            {
-                "component": "span",
-                "props": {"class": "cd2strm-res"},
-                "text": f"历时 {span}s",
-            }
-        )
-    if first.get("internal"):
-        counts.append(_chip("自身生成", "grey"))
-    if first.get("source"):
-        counts.append(_chip(str(first["source"]), "grey"))
-    if paired_acts:
-        counts.append(
-            {
-                "component": "span",
-                "props": {"class": "cd2strm-link"},
-                "text": f"→ 对应记录：{_counters_text(paired_acts)}",
-            }
-        )
-    counts.append(
-        {
-            "component": "span",
-            "props": {"class": "chev"},
-            "content": [
-                {"component": "span", "props": {"class": "cd2strm-gclosed"}, "text": f"展开 {len(rows)} 条 ▾"},
-                {"component": "span", "props": {"class": "cd2strm-gopen"}, "text": f"收起 {len(rows)} 条 ▴"},
-            ],
-        }
-    )
-    times = [str(item.get("time") or "") for item in rows]
-    range_text = times[0] if len(times) == 1 else f'{times[-1].split(" ")[-1]}–{times[0].split(" ")[-1]}'
-    summary: Dict[str, Any] = {
-        "component": "summary",
-        "content": [
-            {"component": "span", "props": {"class": "tm"}, "text": range_text},
-            {
-                "component": "span",
-                "props": {"class": "rail"},
-                "content": [{"component": "span", "props": {"class": "dot"}}],
-            },
-            {
-                "component": "div",
-                "content": [
-                    {"component": "div", "props": {"class": "cd2strm-gsum"}, "content": head},
-                    {"component": "div", "props": {"class": "dr", "title": directory}, "text": directory},
-                    {"component": "div", "props": {"class": "mt"}, "content": counts},
-                ],
-            },
-        ],
-    }
-    # 合并行一律默认折叠（用户要求「默认折叠所有 CD2 通知」）；失败数在分区标题上有红徽章
-    props: Dict[str, Any] = {"class": "cd2strm-gwrap"}
-    return {
-        "component": "details",
-        "props": props,
-        "content": [
-            summary,
-            {
-                "component": "div",
-                "props": {"class": "cd2strm-gdet"},
-                "content": [_feed_line(item) for item in rows],
-            },
-        ],
-    }
-
-
-def _merge_actions(
-    actions: List[Dict[str, Any]], seconds: int
-) -> List[List[Dict[str, Any]]]:
-    """把相邻的「同目录 + 同触发方式」操作记录合并成组（actions 为最新在前）。"""
-    if seconds <= 0:
-        return [[action] for action in actions]
-    groups: List[Dict[str, Any]] = []
-    for action in actions:
-        stamp = _time_seconds(str(action.get("time") or ""))
-        key = (str(action.get("trigger") or ""), _action_dir(action))
-        if groups:
-            current = groups[-1]
-            if (
-                current["key"] == key
-                and stamp is not None
-                and current["last"] is not None
-                and abs(current["last"] - stamp) <= seconds
-                and abs(current["first"] - stamp) <= MERGE_SPAN_LIMIT
-            ):
-                current["rows"].append(action)
-                current["last"] = stamp
-                continue
-        groups.append({"key": key, "rows": [action], "first": stamp, "last": stamp})
-    return [item["rows"] for item in groups]
-
-
-def _action_dir(action: Dict[str, Any]) -> str:
-    """操作记录的来源目录（记录里存的是源文件路径）。"""
-    return _split_path(str(action.get("path") or ""))[0]
-
-
-def _note_dir(event: Dict[str, Any]) -> str:
-    """通知对应的目录：改名事件用目标路径，其余用自身路径。
-
-    改名事件（例如从 CD2 暂存目录进媒体库）的 path 是暂存位置、new_path 才是落点，
-    操作记录里的路径是落点，所以配对要用 new_path 那一侧。
-    """
-    return _split_path(str(event.get("new_path") or event.get("path") or ""))[0]
-
-
-def _group_span(rows: List[Dict[str, Any]]) -> tuple:
-    """一组记录/通知的时间范围（秒，最早 / 最晚）。"""
-    stamps = [
-        stamp
-        for stamp in (_time_seconds(str(item.get("time") or "")) for item in rows)
-        if stamp is not None
-    ]
-    if not stamps:
-        return (None, None)
-    return (min(stamps), max(stamps))
-
-
-def _pair_groups(
-    note_groups: List[List[Dict[str, Any]]],
-    act_groups: List[List[Dict[str, Any]]],
-) -> Dict[int, List[int]]:
-    """把通知组与操作记录组按「同目录 + 时间相邻」配对。
-
-    返回 {通知组下标: [记录组下标, ...]}：同一批通知可能被拆成多段记录（中间隔着一条其它目录的
-    通知就会切开），所以一个通知组允许对应多段记录，展示时把它们的统计合计。
-    目录相同是硬条件（通知用 new_path 的目录，记录用源文件路径的目录），时间上要求两段区间
-    相差不超过 PAIR_SLACK 秒：批处理的记录往往与通知交错发生，完全不重叠也算同一批。
-    """
-    pairs: Dict[int, List[int]] = {}
-    for note_index, notes in enumerate(note_groups):
-        directory = _note_dir(notes[0])
-        note_first, note_last = _group_span(notes)
-        if not directory or None in (note_first, note_last):
-            continue
-        for act_index, acts in enumerate(act_groups):
-            if _action_dir(acts[0]) != directory:
-                continue
-            act_first, act_last = _group_span(acts)
-            if None in (act_first, act_last):
-                continue
-            if note_first - PAIR_SLACK <= act_last and act_first - PAIR_SLACK <= note_last:
-                pairs.setdefault(note_index, []).append(act_index)
-    return pairs
-
-
-def _counters_text(actions: List[Dict[str, Any]]) -> str:
-    """把一组记录的计数器加起来，生成「新增 55 · 跳过 0 · 失败 0」这样的短文案。"""
-    total: Dict[str, int] = {}
-    for action in actions:
-        for key, value in (action.get("counters") or {}).items():
-            total[key] = total.get(key, 0) + int(value or 0)
-    parts = [f"新增 {total.get('links_created', 0)}"]
-    if total.get("links_updated"):
-        parts.append(f"更新 {total['links_updated']}")
-    parts.append(f"跳过 {total.get('links_skipped', 0)}")
-    parts.append(f"失败 {total.get('links_failed', 0) + total.get('metadata_failed', 0)}")
-    if total.get("metadata_copied"):
-        parts.append(f"元数据 {total['metadata_copied']}")
-    cleaned = (
-        total.get("removed_links", 0)
-        + total.get("removed_metadata", 0)
-        + total.get("removed_dirs", 0)
-    )
-    if cleaned:
-        parts.append(f"清理 {cleaned}")
-    return " · ".join(parts)
-
-
-def _record_group(
-    rows: List[Dict[str, Any]], note_count: int = 0
-) -> Dict[str, Any]:
-    """把同目录同触发方式的多条操作记录渲染成一条可展开的聚合行。"""
-    first = rows[0]
-    directory = _action_dir(first)
-    total = len(rows)
-    failed = sum(1 for item in rows if item.get("error"))
-    failed += sum(
-        1
-        for item in rows
-        for key in ("links_failed", "metadata_failed")
-        if int((item.get("counters") or {}).get(key) or 0)
-    )
-    tone = "bad" if failed else "ok"
-    tail = "/".join([part for part in directory.split("/") if part][-2:]) or directory
-    head: List[Dict[str, Any]] = [
-        _chip("事件" if str(first.get("trigger")) == "event" else "手动", "grey"),
-        {"component": "span", "props": {"class": "nm", "title": directory}, "text": tail or "（无目录）"},
-        {"component": "span", "props": {"class": "cnt"}, "text": f"{total} 次"},
-    ]
-    meta: List[Dict[str, Any]] = [
-        {
-            "component": "span",
-            "props": {"class": f"cd2strm-st {tone}".strip()},
-            "text": _counters_text(rows),
-        }
-    ]
-    first_sec, last_sec = _group_span(rows)
-    if total > 1 and first_sec is not None and last_sec is not None:
-        meta.append(
-            {
-                "component": "span",
-                "props": {"class": "cd2strm-res"},
-                "text": f"历时 {abs(first_sec - last_sec)}s",
-            }
-        )
-    if note_count:
-        meta.append(
-            {
-                "component": "span",
-                "props": {"class": "cd2strm-link"},
-                "text": f"← 对应通知 {note_count} 条",
-            }
-        )
-    meta.append(
-        {
-            "component": "span",
-            "props": {"class": "chev"},
-            "content": [
-                {"component": "span", "props": {"class": "cd2strm-gclosed"}, "text": f"展开 {total} 条 ▾"},
-                {"component": "span", "props": {"class": "cd2strm-gopen"}, "text": f"收起 {total} 条 ▴"},
-            ],
-        }
-    )
-    times = [str(item.get("time") or "") for item in rows]
-    range_text = times[0] if len(times) == 1 else f'{times[-1].split(" ")[-1]}–{times[0].split(" ")[-1]}'
-    props: Dict[str, Any] = {"class": "cd2strm-gwrap"}
-    if failed:
-        props["open"] = True
-    return {
-        "component": "details",
-        "props": props,
-        "content": [
-            {
-                "component": "summary",
-                "content": [
-                    {"component": "span", "props": {"class": "tm"}, "text": range_text},
-                    {
-                        "component": "span",
-                        "props": {"class": "rail"},
-                        "content": [{"component": "span", "props": {"class": "dot"}}],
-                    },
-                    {
-                        "component": "div",
-                        "content": [
-                            {"component": "div", "props": {"class": "cd2strm-gsum"}, "content": head},
-                            {"component": "div", "props": {"class": "dr", "title": directory}, "text": directory},
-                            {"component": "div", "props": {"class": "mt"}, "content": meta},
-                        ],
-                    },
-                ],
-            },
-            {
-                "component": "div",
-                "props": {"class": "cd2strm-gdet"},
-                "content": [_record_line(item) for item in rows],
-            },
-        ],
-    }
-
-
-def _sync_feed(
-    page: int,
-    page_size: int,
-    groups: List[List[Dict[str, Any]]],
-    pairs: Optional[Dict[int, List[int]]] = None,
-    act_groups: Optional[List[List[Dict[str, Any]]]] = None,
-    empty_hint: str = "",
-) -> Dict[str, Any]:
-    """本组的 CD2 通知流：按合并窗口折叠同目录同类型的相邻通知，分页按合并后的条目算。"""
-    pairs = pairs or {}
-    total = sum(len(group) for group in groups)
-    page = _clamp_page(page, page_size, len(groups))
-    start = max(0, (page - 1) * page_size)
-    window = list(enumerate(groups))[start : start + page_size]
-    items: List[Dict[str, Any]] = []
-    for index, group in window:
-        if len(group) == 1:
-            items.append(_feed_line(group[0]))
-            continue
-        paired: List[Dict[str, Any]] = []
-        for act_index in pairs.get(index, []):
-            if act_groups and 0 <= act_index < len(act_groups):
-                paired.extend(act_groups[act_index])
-        items.append(_feed_group(group, paired or None))
-    if not items:
-        items = [
-            {
-                "component": "div",
-                "props": {"class": "cd2strm-hint"},
-                "text": empty_hint or "暂无通知：CloudDrive2 只在变更经由它自身发生时推送。",
-            }
-        ]
-    shown = sum(len(group) for _, group in window)
-    failed = sum(
-        1 for _, group in window for event in group if "失败" in str(event.get("result") or "")
-    )
-    head_content: List[Dict[str, Any]] = [
-        {"component": "span", "props": {"class": "cd2strm-fh"}, "text": "CD2 通知"},
-        _chip(f"共 {total} 条", "grey"),
-    ]
-    if len(groups) < total:
-        head_content.append(_chip(f"合并为 {len(groups)} 组", "primary"))
-    if failed:
-        # 折叠起来也要能看出有没有失败
-        head_content.append(_chip(f"失败 {failed}", "error"))
-    head_content.append(
-        {
-            "component": "span",
-            "props": {"class": "cd2strm-count"},
-            "text": f"已显示最新 {shown} 条",
-        }
-    )
-    # 默认折叠：标题行本身就是 summary，点开才看明细（三个视图一致）
-    return {
-        "component": "details",
-        "props": {"class": "cd2strm-fold cd2strm-fsec"},
-        "content": [
-            {"component": "summary", "props": {"class": "cd2strm-fhead"}, "content": head_content},
-            {
-                "component": "div",
-                "props": {"class": "cd2strm-feed", "style": dict(FEED_BOX_STYLE)},
-                "content": items,
-            },
-        ],
-    }
-
-
-def _record_line(action: Dict[str, Any]) -> Dict[str, Any]:
-    """把一条操作记录渲染成活动流行：时间 / 轴点 / 触发+统计 / 生成文件。"""
-    text = str(action.get("summary") or "")
-    error = str(action.get("error") or "")
-    files = list(action.get("files") or [])
-    file_nodes: List[Dict[str, Any]] = [
-        {"component": "div", "props": {"class": "cd2strm-pth", "title": item}, "text": item}
-        for item in files[:5]
-    ]
-    if len(files) > 5:
-        file_nodes.append(
-            {
-                "component": "div",
-                "props": {"class": "cd2strm-count"},
-                "text": f"其余 {len(files) - 5} 个已省略",
-            }
-        )
-    if not file_nodes:
-        file_nodes.append({"component": "div", "props": {"class": "cd2strm-count"}, "text": "—"})
-    tone = "bad" if error else "ok"
-    meta: List[Dict[str, Any]] = [
-        {
-            "component": "span",
-            "props": {"class": f"cd2strm-st {tone}".strip()},
-            "text": "出错" if error else "完成",
-        },
-        {
-            "component": "span",
-            "props": {"class": "cd2strm-res", "title": text},
-            "text": text or "无变化",
-        },
-    ]
-    if error:
-        meta.append(
-            {
-                "component": "span",
-                "props": {"class": "cd2strm-res cd2strm-bad", "title": error},
-                "text": f"错误：{error}",
-            }
-        )
-    return {
-        "component": "div",
-        "props": {"class": f"cd2strm-fi {tone}".strip()},
-        "content": [
-            {"component": "span", "props": {"class": "tm"}, "text": str(action.get("time") or "")},
-            {
-                "component": "span",
-                "props": {"class": "rail"},
-                "content": [{"component": "span", "props": {"class": "dot"}}],
-            },
-            {
-                "component": "div",
-                "props": {"class": "bd"},
-                "content": [
-                    {
-                        "component": "div",
-                        "props": {"class": "top"},
-                        "content": [
-                            _chip(str(action.get("trigger") or "事件"), "grey"),
-                            {
-                                "component": "span",
-                                "props": {"class": "nm"},
-                                "text": str(action.get("rule") or "本组"),
-                            },
-                        ],
-                    },
-                    {"component": "div", "props": {"class": "mt"}, "content": meta},
-                    {"component": "div", "props": {"class": "files"}, "content": file_nodes},
-                ],
-            },
-        ],
-    }
-
-
-def _record_feed(
-    page: int,
-    page_size: int,
-    groups: List[List[Dict[str, Any]]],
-    reverse_pairs: Optional[Dict[int, int]] = None,
-    note_groups: Optional[List[List[Dict[str, Any]]]] = None,
-) -> Dict[str, Any]:
-    """本组的操作记录流：同目录同触发方式的相邻记录折叠成一条聚合并行，分页按组算。"""
-    reverse_pairs = reverse_pairs or {}
-    total = sum(len(group) for group in groups)
-    page = _clamp_page(page, page_size, len(groups))
-    start = max(0, (page - 1) * page_size)
-    window = list(enumerate(groups))[start : start + page_size]
-    items: List[Dict[str, Any]] = []
-    for index, group in window:
-        if len(group) == 1:
-            items.append(_record_line(group[0]))
-            continue
-        note_count = 0
-        if index in reverse_pairs and note_groups:
-            note_count = len(note_groups[reverse_pairs[index]])
-        items.append(_record_group(group, note_count))
-    if not items:
-        items = [{"component": "div", "props": {"class": "cd2strm-hint"}, "text": "暂无操作记录"}]
-    shown = sum(len(group) for _, group in window)
-    head_content: List[Dict[str, Any]] = [
-        {"component": "span", "props": {"class": "cd2strm-fh"}, "text": "操作记录"},
-        _chip(f"共 {total} 条", "grey"),
-    ]
-    if len(groups) < total:
-        head_content.append(_chip(f"合并为 {len(groups)} 组", "primary"))
-    head_content.append(
-        {
-            "component": "span",
-            "props": {"class": "cd2strm-count"},
-            "text": f"已显示最新 {shown} 条",
-        }
-    )
-    return {
-        "component": "div",
-        "props": {"class": "cd2strm-fsec"},
-        "content": [
-            {"component": "div", "props": {"class": "cd2strm-fhead"}, "content": head_content},
-            {
-                "component": "div",
-                "props": {"class": "cd2strm-feed", "style": dict(FEED_BOX_STYLE)},
-                "content": items,
-            },
-        ],
-    }
-
-
-def _clamp_page(page: int, page_size: int, total: int) -> int:
-    """把页码限制在有效范围内。"""
-    if page_size <= 0:
-        return 1
-    max_page = max(1, (total + page_size - 1) // page_size)
-    return max(1, min(page, max_page))
-
-
-def _page_window(items: List[Dict[str, Any]], page: int, page_size: int) -> List[Dict[str, Any]]:
-    """按页码与每页条数截取一段数据。"""
-    start = max(0, (page - 1) * page_size)
-    return items[start : start + page_size]
-
-
-def _pager(
-    plugin_id: str,
-    api_token: str,
-    key: str,
-    page: int,
-    page_size: int,
-    total: int,
-) -> Dict[str, Any]:
-    """构造消息显示范围控制条：每页组数 + 上一页 / 下一页。
-
-    合并显示之后，翻页单位是「合并后的条目（组）」而不是原始条数；
-    各分区标题里已经写明「共 N 条 · 合并为 M 组 · 已显示最新 X 条」，这里只报页码与每页组数。
-    """
-    api = f"plugin/{plugin_id}/display?apikey={api_token}"
-    sizes: List[Dict[str, Any]] = []
-    for size in (5, 10, 20, 30, 50, 100):
-        sizes.append(
-            {
-                "component": "span",
-                "props": {"class": "size on" if size == page_size else "size"},
-                "text": str(size),
-                "events": {
-                    "click": {
-                        "api": api,
-                        "method": "post",
-                        "params": {"index": key, "page_size": size},
-                    }
-                },
-            }
-        )
-    max_page = max(1, (total + page_size - 1) // page_size) if page_size else 1
-    return {
-        "component": "div",
-        "props": {"class": "cd2strm-pager"},
-        "content": [
-            {"component": "span", "props": {"class": "lab"}, "text": "显示消息范围：每页"},
-            *sizes,
-            {
-                "component": "span",
-                "props": {"class": "nav", "title": "上一页"},
-                "text": "‹",
-                "events": {
-                    "click": {
-                        "api": api,
-                        "method": "post",
-                        "params": {"index": key, "page": page - 1},
-                    }
-                },
-            },
-            {
-                "component": "span",
-                "props": {"class": "pos"},
-                # 合并之后翻页按「组」算：这里写清每页多少组，别再拿组数冒充条数
-                "text": f"第 {page} / {max_page} 页（每页 {page_size} 组 · 共 {total} 组）",
-            },
-            {
-                "component": "span",
-                "props": {"class": "nav", "title": "下一页"},
-                "text": "›",
-                "events": {
-                    "click": {
-                        "api": api,
-                        "method": "post",
-                        "params": {"index": key, "page": page + 1},
-                    }
-                },
-            },
-        ],
-    }
-
-
-def _event_line(event: Dict[str, Any]) -> Dict[str, Any]:
-    """把一条 CD2 通知渲染成表格行：时间 / 变更 / 内容 / 结果。"""
-    path = str(event.get("path") or "")
-    result = str(event.get("result") or "")
-    if not event.get("done"):
-        state_class, state_text = "", "处理中"
-    elif result.startswith("失败"):
-        state_class, state_text = "bad", "失败"
-    elif result.startswith("跳过"):
-        state_class, state_text = "skip", "跳过"
-    else:
-        state_class, state_text = "ok", "完成"
-    if not result and not event.get("done"):
-        result = "等待处理"
-    tail: List[Dict[str, Any]] = [
-        {
-            "component": "span",
-            "props": {"class": f"cd2strm-st {state_class}".strip()},
-            "text": state_text,
-        },
-        {
-            "component": "span",
-            "props": {"class": "cd2strm-res", "title": result or "—"},
-            "text": result or "—",
-        },
-    ]
-    if event.get("internal"):
-        tail.append(_chip("自身生成", "grey"))
-    if event.get("source"):
-        tail.append(_chip(str(event["source"]), "grey"))
-    return {
-        "component": "div",
-        "props": {"class": "cd2strm-tr ev"},
-        "content": [
-            {
-                "component": "span",
-                "props": {"class": "cd2strm-t"},
-                "text": str(event.get("time") or ""),
-            },
-            _change_chip(str(event.get("change_type") or "")),
-            {"component": "span", "props": {"class": "cd2strm-pth", "title": path}, "text": path},
-            {"component": "span", "props": {"class": "cd2strm-r"}, "content": tail},
-        ],
-    }
-
-
-def _notifications_card(
-    key: str,
-    page: int,
-    page_size: int,
-    events: List[Dict[str, Any]],
-    empty_hint: str = "",
-) -> Dict[str, Any]:
-    """构建某个目录组的 CD2 通知区：表头 + 按处理结果分组，整体默认展开。"""
-    del key
-    total = len(events)
-    page = _clamp_page(page, page_size, total)
-    window = _page_window(events, page, page_size)
-    grouped: Dict[str, List[Dict[str, Any]]] = {}
-    for event in window:
-        grouped.setdefault(str(event.get("outcome") or "其它"), []).append(event)
-    ordered = sorted(grouped.items(), key=lambda item: (item[0] != "已受理", item[0]))
-    rows: List[Dict[str, Any]] = [
-        {
-            "component": "div",
-            "props": {"class": "cd2strm-tr th ev"},
-            "content": [
-                {"component": "span", "props": {"class": "h"}, "text": "时间"},
-                {"component": "span", "props": {"class": "h"}, "text": "变更"},
-                {"component": "span", "props": {"class": "h"}, "text": "内容"},
-                {
-                    "component": "span",
-                    "props": {"class": "h", "style": {"text-align": "right"}},
-                    "text": "结果",
-                },
-            ],
-        }
-    ]
-    for position, (outcome, items) in enumerate(ordered):
-        color = {"已受理": "info", "已忽略": "grey"}.get(outcome, "primary")
-        rows.append(
-            _collapsible(
-                summary=[
-                    _chip(outcome, color),
-                    {
-                        "component": "span",
-                        "props": {"class": "cd2strm-count"},
-                        "text": f"{len(items)} 条",
-                    },
-                ],
-                body=[_event_line(event) for event in items],
-                opened=position == 0,
-                css="cd2strm-nested",
-            )
-        )
-    if not ordered:
-        rows.append(
-            {
-                "component": "div",
-                "props": {"class": "cd2strm-hint"},
-                "text": empty_hint or "暂无通知：CloudDrive2 只在变更经由它自身发生时推送。",
-            }
-        )
-    shown = min(total, page * page_size) if total else 0
-    return _collapsible(
-        summary=[
-            {"component": "span", "text": "CD2 通知"},
-            _chip(f"共 {total} 条", "grey"),
-            {
-                "component": "span",
-                "props": {"class": "cd2strm-count"},
-                "text": f"已显示最新 {shown} 条",
-            },
-        ],
-        body=rows,
-        opened=True,
-    )
-
-
-def _actions_card(page: int, page_size: int, actions: List[Dict[str, Any]]) -> Dict[str, Any]:
-    """构建某个目录组的操作记录区：表格行（时间 / 触发 / 统计 / 处理文件），默认折叠。"""
-    total = len(actions)
-    page = _clamp_page(page, page_size, total)
-    window = _page_window(actions, page, page_size)
-    lines: List[Dict[str, Any]] = [
-        {
-            "component": "div",
-            "props": {"class": "cd2strm-tr th rec"},
-            "content": [
-                {"component": "span", "props": {"class": "h"}, "text": "时间"},
-                {"component": "span", "props": {"class": "h"}, "text": "触发"},
-                {"component": "span", "props": {"class": "h"}, "text": "统计"},
-                {"component": "span", "props": {"class": "h"}, "text": "生成 / 处理文件"},
-            ],
-        }
-    ]
-    for action in window:
-        text = str(action.get("summary") or "")
-        if action.get("error"):
-            text = f"{text}｜错误：{action['error']}" if text else f"错误：{action['error']}"
-        files = list(action.get("files") or [])
-        file_nodes: List[Dict[str, Any]] = []
-        for item in files[:5]:
-            file_nodes.append(
-                {
-                    "component": "div",
-                    "props": {"class": "cd2strm-pth", "title": item},
-                    "text": item,
-                }
-            )
-        if len(files) > 5:
-            file_nodes.append(
-                {
-                    "component": "div",
-                    "props": {"class": "cd2strm-count"},
-                    "text": f"其余 {len(files) - 5} 个已省略",
-                }
-            )
-        if not file_nodes:
-            file_nodes.append(
-                {"component": "div", "props": {"class": "cd2strm-count"}, "text": "—"}
-            )
-        lines.append(
-            {
-                "component": "div",
-                "props": {"class": "cd2strm-tr rec"},
-                "content": [
-                    {
-                        "component": "span",
-                        "props": {"class": "cd2strm-t"},
-                        "text": str(action.get("time") or ""),
-                    },
-                    _chip(str(action.get("trigger") or "事件"), "grey"),
-                    {
-                        "component": "span",
-                        "props": {"class": "cd2strm-s", "title": text},
-                        "text": text or "无变化",
-                    },
-                    {
-                        "component": "span",
-                        "props": {"class": "cd2strm-fl"},
-                        "content": file_nodes,
-                    },
-                ],
-            }
-        )
-    if len(lines) == 1:
-        lines.append(
-            {"component": "div", "props": {"class": "cd2strm-hint"}, "text": "暂无操作记录"}
-        )
-    return _collapsible(
-        summary=[
-            {"component": "span", "text": "操作记录"},
-            _chip(f"{total} 条", "grey"),
-        ],
-        body=lines,
-        opened=False,
-    )
-
-
-def _unmatched_card(
-    plugin_id: str,
-    api_token: str,
-    events: List[Dict[str, Any]],
-    page: int,
-    page_size: int,
-    ignored_count: int = 0,
-    excluded_count: int = 0,
-) -> Dict[str, Any]:
-    """构建未匹配任何目录组的通知卡片：按来源分组，整体可折叠、默认折叠。"""
-    labels = (
-        ("whitelist_miss", "后缀未匹配"),
-        ("internal", "自身生成（插件回声）"),
-        ("rule_miss", "不在目录组内"),
-    )
-    total = len(events)
-    page = _clamp_page(page, page_size, total)
-    window = _page_window(events, page, page_size)
-    grouped: Dict[str, List[Dict[str, Any]]] = {}
-    for event in window:
-        category = str(
-            event.get("category") or ("internal" if event.get("internal") else "rule_miss")
-        )
-        grouped.setdefault(category, []).append(event)
-    body: List[Dict[str, Any]] = []
-    for position, (category, title) in enumerate(labels):
-        items = grouped.get(category) or []
-        if not items:
-            continue
-        body.append(
-            _collapsible(
-                summary=[
-                    _chip(title, "grey"),
-                    {
-                        "component": "span",
-                        "props": {"class": "cd2strm-count"},
-                        "text": f"{len(items)} 条",
-                    },
-                ],
-                body=[_feed_line(event) for event in items],
-                opened=position == 0 and category != "internal",
-                css="cd2strm-nested",
-            )
-        )
-    if not body:
-        body = [{"component": "div", "props": {"class": "cd2strm-count"}, "text": "暂无未匹配通知"}]
-    summary: List[Dict[str, Any]] = [
-        {"component": "span", "text": "未匹配的strm通知"},
-        _chip(f"{total} 条", "grey"),
-    ]
-    if ignored_count:
-        summary.append(_chip(f"累计 {ignored_count} 条", "grey"))
-    if excluded_count:
-        summary.append(_chip(f"排除目录 {excluded_count} 条", "grey"))
-    summary.insert(0, {"component": "span", "props": {"class": "cd2strm-stripe"}})
-    return _collapsible(
-        summary=summary,
-        body=[
-            *body,
-            _pager(plugin_id, api_token, "other", page, page_size, total),
-        ],
-        opened=False,
-        css="cd2strm-group",
-    )
+    for item in ignored[-50:]:
+        rows.append(_trow([
+            _cell({"component": "span", "props": {"class": "tcell"}, "text": str(item.get("time") or "")}),
+            _cell(_change_k(str(item.get("change_type") or ""))),
+            _cell({"component": "span", "props": {"class": "path", "title": str(item.get("path") or "")},
+                   "text": str(item.get("path") or "")}),
+            _cell({"component": "span", "props": {"class": "sub"}, "text": str(item.get("reason") or "")}),
+        ], cols))
+    if not rows:
+        rows = [_empty_row(4)]
+    return {"component": "div", "props": {"class": "cd2strm-box"}, "content": [
+        {"component": "div", "props": {"class": "cd2strm-box-hd"}, "content": [
+            {"component": "b", "text": title}, _sp(),
+            {"component": "span", "props": {"class": "r"}, "text": f"{len(ignored)} 条"}]},
+        {"component": "div", "props": {"class": "cd2strm-box-bd", "style": {"padding": "0"}},
+         "content": [_table(["时间", "变更", "路径", "原因"], rows, cols)]},
+    ]}
